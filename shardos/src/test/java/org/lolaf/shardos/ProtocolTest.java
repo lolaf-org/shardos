@@ -51,7 +51,14 @@ class ProtocolTest {
         assertThat(session.kind()).isEqualTo(Protocol.Kind.SESSION);
         assertThat(session.nonce()).isEqualTo(11);
         assertThat(session.session()).isEqualTo(22);
-        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.RENEWED, Protocol.Kind.STALE, Protocol.Kind.RELEASED}) {
+        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.RENEWED, Protocol.Kind.PENDING}) {
+            Protocol.Answer lease = Protocol.readAnswer(Protocol.lease(kind, 31, 32, 33));
+            assertThat(lease.kind()).isEqualTo(kind);
+            assertThat(lease.session()).isEqualTo(31);
+            assertThat(lease.sequence()).isEqualTo(32);
+            assertThat(lease.confirmedAgoNanos()).isEqualTo(33);
+        }
+        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.STALE, Protocol.Kind.RELEASED}) {
             Protocol.Answer echo = Protocol.readAnswer(Protocol.echo(kind, 31, 32));
             assertThat(echo.kind()).isEqualTo(kind);
             assertThat(echo.session()).isEqualTo(31);

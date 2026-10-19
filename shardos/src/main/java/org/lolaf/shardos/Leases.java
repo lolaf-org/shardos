@@ -18,6 +18,7 @@ package org.lolaf.shardos;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -44,9 +45,10 @@ final class Leases {
 
     /**
      * A new leadership knows nothing of the last one's renewals, so every member's lease is counted from the election:
-     * none can be granted away before it would have expired.
+     * none can be granted away before it would have expired. The exception is a previous leader seen leaving: the
+     * successor of a leader that stopped usually hears it leave before it is elected.
      */
-    void elected(long now, Collection<Integer> members) {
+    void elected(long now, Collection<Integer> members, OptionalInt previousLeaderLeft) {
         renewedAt.clear();
         held.clear();
         released.clear();
@@ -54,6 +56,7 @@ final class Leases {
         for (int member : members) {
             renewedAt.put(member, now);
         }
+        previousLeaderLeft.ifPresent(this::departed);
     }
 
     void renewed(int node, long now, Epoch heldEpoch) {

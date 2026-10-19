@@ -32,6 +32,9 @@ interface Loop {
 
     void schedule(Runnable task, long delayMillis);
 
+    /**
+     * Returns once no task is running, unless called from a task, so the caller may then touch the node's state.
+     */
     void shutdown();
 
     /**
@@ -40,9 +43,11 @@ interface Loop {
     long nowNanos();
 
     static Loop thread(String name) {
+        Thread[] loopThread = new Thread[1];
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, name);
             thread.setDaemon(true);
+            loopThread[0] = thread;
             return thread;
         });
         return new Loop() {
@@ -67,6 +72,14 @@ interface Loop {
             @Override
             public void shutdown() {
                 executor.shutdownNow();
+                if (Thread.currentThread() == loopThread[0]) {
+                    return;
+                }
+                try {
+                    executor.awaitTermination(1, TimeUnit.MINUTES);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
 
             @Override

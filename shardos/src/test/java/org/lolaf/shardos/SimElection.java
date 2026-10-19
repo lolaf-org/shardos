@@ -230,11 +230,23 @@ final class SimElection {
     }
 
     private OptionalLong confirmed(int id) {
-        if (id == leader && live.contains(id)) {
-            return OptionalLong.of(time.nowNanos());
-        }
         Long frozen = confirmationFrozenAt.get(id);
-        return frozen == null ? OptionalLong.empty() : OptionalLong.of(frozen);
+        if (frozen != null) {
+            return OptionalLong.of(frozen);
+        }
+        return id == leader && live.contains(id) ? OptionalLong.of(time.nowNanos()) : OptionalLong.empty();
+    }
+
+    /**
+     * The leader's quorum stops answering it, yet it still leads: the moment between losing a quorum and stepping
+     * down, held open.
+     */
+    void quorumQuiet(int id) {
+        confirmationFrozenAt.put(id, time.nowNanos());
+    }
+
+    void quorumHeard(int id) {
+        confirmationFrozenAt.remove(id);
     }
 
     private Optional<Epoch> publish(int id) {

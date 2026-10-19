@@ -56,6 +56,9 @@ Every owner holds a lease covering all its shards, and may act on them only whil
 - A node whose lease runs out stops its shards on its own and reports them released. This is what makes a crashed,
   paused or partitioned owner safe to replace: by the time the leader may grant its shards, it has stopped.
 - The leader revokes a node by refusing its renewals, which it does for a node it considers gone.
+- A follower's lease never outlasts its leader's: each answer says how long ago the leader's own leadership was last
+  confirmed, and the follower's lease is that much shorter. A leader deposed without knowing it, still answering a
+  follower cut off with it, can therefore keep nobody working past the moment its successor may move their shards.
 - The leader cannot renew its own lease, so it uses the election's own evidence: its lease runs from the moment a
   quorum last confirmed its leadership (`leadershipConfirmedNanos()` in primos) plus `L`. A leader frozen and replaced
   finds its lease expired when it wakes.
@@ -71,13 +74,26 @@ owner still works on it. So a new leader does not plan until it knows the latest
   fetch that assignment from the node that holds it, and plan from the newest.
 - It plans once every member has renewed with it, or has run out its lease, `L × (1 + drift)` after the election.
 
+**Nobody stops while it catches up.** Until it plans, the new leader vouches for no shard, but it lets every lease that
+has not lapsed continue over the shards it already covered, its own included; a lapsed lease is not revived. A leader
+change therefore never interrupts work, whether the old leader stopped or crashed.
+
 In a healthy cluster every member renews within a round trip of the election, so the new leader plans almost at once.
-Only a member that is silent at that moment makes it wait out `L`, and it must: that member might still be acting.
+A member silent at that moment, such as a crashed old leader, delays planning by `L`, and it must: that member might
+still be acting. That delays moving shards, not working on them.
 
 A renewal extends a lease only for the epoch the node holds, and only while the leader confirms that node's shards in
 it are still its own. Otherwise the leader answers that the node is stale, the lease is not extended, and the node
 fetches. A node whose shards did not move keeps renewing on its older epoch without a gap; a stale claim is never
 revived.
+
+### Stopping a node
+
+Close shardos before the coordinator, and let the process exit normally. `close()` returns only once the node has
+stopped: from then on it owns nothing, and your listener has been told every shard it worked on is released. Stopping
+primos afterwards tells the cluster the node left, and the leader then moves its shards at once rather than waiting
+out its lease, which is safe only because the node has already stopped. A leader that stops this way has its shards
+moved within a round trip of its successor's election.
 
 ### Choosing `L` and the silence grace
 

@@ -34,12 +34,16 @@ import lombok.experimental.UtilityClass;
  * answer   version u8, kind u8, then:
  *            ASSIGNMENT    the assignment's bytes
  *            SESSION       nonce u64, session u64
- *            RENEWED, STALE, RELEASED   session u64, sequence u64
+ *            RENEWED, PENDING   session u64, sequence u64, confirmed ago u64 (nanoseconds)
+ *            STALE, RELEASED    session u64, sequence u64
  *            NONE_YET, NOT_LEADER, REFUSED   nothing
  * </pre>
  *
  * <p>An answer that belongs to a request echoes what identifies it, the HELLO nonce or the session and sequence, so a
  * replayed answer cannot pass for the one awaited.
+ *
+ * <p>A lease-bearing answer says how long ago the leader's own leadership was last confirmed, and the node shortens its
+ * lease by that much, so no follower's lease outlasts its leader's.
  */
 @UtilityClass
 class Protocol {
@@ -47,7 +51,12 @@ class Protocol {
     static final byte VERSION = 1;
 
     enum Kind {
-        FETCH, HELLO, ASSIGNMENT, NONE_YET, NOT_LEADER, SESSION, REFUSED, HELD, RENEW, RENEWED, STALE, RELEASE, RELEASED;
+        FETCH, HELLO, ASSIGNMENT, NONE_YET, NOT_LEADER, SESSION, REFUSED, HELD, RENEW, RENEWED, STALE, RELEASE, RELEASED,
+        /**
+         * A leader still catching up: an unbroken lease continues over the shards it already covered, a lapsed one is
+         * not revived.
+         */
+        PENDING;
 
         static Kind of(byte code) {
             Kind[] kinds = values();
@@ -82,6 +91,7 @@ class Protocol {
         long nonce;
         long session;
         long sequence;
+        long confirmedAgoNanos;
         byte[] payload;
     }
 
@@ -126,7 +136,16 @@ class Protocol {
     }
 
     /**
-     * RENEWED, STALE or RELEASED, echoing the request they answer.
+     * RENEWED or PENDING, echoing the renewal they answer.
+     */
+    static byte[] lease(Kind kind, long session, long sequence, long confirmedAgoNanos) {
+        ByteBuffer out = ByteBuffer.allocate(26);
+        out.put(VERSION).put(kind.code()).putLong(session).putLong(sequence).putLong(confirmedAgoNanos);
+        return out.array();
+    }
+
+    /**
+     * STALE or RELEASED, echoing the request they answer.
      */
     static byte[] echo(Kind kind, long session, long sequence) {
         ByteBuffer out = ByteBuffer.allocate(18);
@@ -194,19 +213,22 @@ class Protocol {
             Answer answer;
             switch (kind) {
                 case ASSIGNMENT:
-                    return new Answer(kind, 0, 0, 0, Arrays.copyOfRange(bytes, 2, bytes.length));
+                    return new Answer(kind, 0, 0, 0, 0, Arrays.copyOfRange(bytes, 2, bytes.length));
                 case SESSION:
-                    answer = new Answer(kind, in.getLong(), in.getLong(), 0, new byte[0]);
+                    answer = new Answer(kind, in.getLong(), in.getLong(), 0, 0, new byte[0]);
                     break;
                 case RENEWED:
+                case PENDING:
+                    answer = new Answer(kind, 0, in.getLong(), in.getLong(), in.getLong(), new byte[0]);
+                    break;
                 case STALE:
                 case RELEASED:
-                    answer = new Answer(kind, 0, in.getLong(), in.getLong(), new byte[0]);
+                    answer = new Answer(kind, 0, in.getLong(), in.getLong(), 0, new byte[0]);
                     break;
                 case NONE_YET:
                 case NOT_LEADER:
                 case REFUSED:
-                    answer = new Answer(kind, 0, 0, 0, new byte[0]);
+                    answer = new Answer(kind, 0, 0, 0, 0, new byte[0]);
                     break;
                 default:
                     throw new IllegalArgumentException(kind + " is not an answer");

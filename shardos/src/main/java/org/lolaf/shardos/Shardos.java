@@ -48,6 +48,8 @@ public final class Shardos implements AutoCloseable {
     private static final long FIRST_RETRY_MILLIS = 50;
     private static final long LAST_RETRY_MILLIS = 2_000;
     private static final int HISTORY = 64;
+    // How soon to look again for a lease that ran out before the last quorum confirmation: one heartbeat, roughly.
+    private static final long CONFIRMATION_RETRY_MILLIS = 10;
 
     private final Coordinator coordinator;
     private final Transport transport;
@@ -83,6 +85,7 @@ public final class Shardos implements AutoCloseable {
     private final Map<Integer, Long> silentSince = new HashMap<>();
     private long silences;
     private int[] active = new int[0];
+    private volatile boolean closed;
     private final Set<Integer> confirmed = new HashSet<>();
     private final Set<Integer> toConfirm = new TreeSet<>();
     private Epoch confirmationsSentFor;
@@ -97,6 +100,9 @@ public final class Shardos implements AutoCloseable {
     private boolean firstPlan;
     private long currentLeaderTerm;
     private long followedTerm = -1;
+    private int lastLeader = -1;
+    private long lastLeaderTerm;
+    private long leaderLeftInTerm = -1;
     private long replanAt = Long.MAX_VALUE;
 
     private Shardos(Builder builder) {
@@ -130,10 +136,26 @@ public final class Shardos implements AutoCloseable {
         }
     }
 
+    /**
+     * Stops this node acting before returning: it owns nothing from then on, and the listener is told every shard it
+     * acted on is released. Close it before the coordinator, because a leader counts a departed node's lease as
+     * expired at once.
+     */
     @Override
     public void close() {
+        closed = true;
         loop.shutdown();
         transport.close();
+        int[] stopped = active;
+        active = new int[0];
+        Assignment assignment = current;
+        if (stopped.length > 0 && assignment != null) {
+            try {
+                listener.onShardsChanged(new int[0], stopped, assignment.epoch());
+            } catch (RuntimeException failure) {
+                log.error("a shards listener threw on closing; the node is closed regardless", failure);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ what the application reads
@@ -204,7 +226,7 @@ public final class Shardos implements AutoCloseable {
      */
     public Optional<Duration> leaseRemaining() {
         Assignment assignment = current;
-        if (handover != Handover.ACKNOWLEDGED || assignment == null) {
+        if (handover != Handover.ACKNOWLEDGED || assignment == null || closed) {
             return Optional.empty();
         }
         long left = leaseExpiry(assignment) - loop.nowNanos();
@@ -230,6 +252,9 @@ public final class Shardos implements AutoCloseable {
      * by holding an assignment already outdated for it.
      */
     private int[] acting(Assignment assignment) {
+        if (closed) {
+            return new int[0];
+        }
         int[] assigned = assignment.ownedBy(self);
         if (handover != Handover.ACKNOWLEDGED) {
             return assigned;
@@ -252,19 +277,19 @@ public final class Shardos implements AutoCloseable {
             return confirmedAt.isPresent() ? confirmedAt.getAsLong() + lease : Long.MIN_VALUE;
         }
         Grant held = grant;
-        return held == null ? Long.MIN_VALUE : held.sentAt + lease;
+        return held == null ? Long.MIN_VALUE : held.expiresAt;
     }
 
     /**
-     * A renewal the leader answered: sent at {@code sentAt} on this node's clock, validating the shards, ascending, the
-     * node owned in the epoch it renewed on.
+     * A renewal the leader answered: a lease ending at {@code expiresAt} on this node's clock, over the shards,
+     * ascending, the node owned in the epoch it renewed on.
      */
     private static final class Grant {
-        final long sentAt;
+        final long expiresAt;
         final int[] shards;
 
-        Grant(long sentAt, int[] shards) {
-            this.sentAt = sentAt;
+        Grant(long expiresAt, int[] shards) {
+            this.expiresAt = expiresAt;
             this.shards = shards;
         }
     }
@@ -276,6 +301,14 @@ public final class Shardos implements AutoCloseable {
         // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
         if (!next.equals(Optional.ofNullable(leader)) || selfLeads != leading || term != followedTerm) {
             followedTerm = term;
+            // Only the leader of the term just before can be trusted gone: it cannot rejoin that term, while a node
+            // that left earlier may have restarted under a leadership this node never heard of.
+            OptionalInt previousLeaderLeft = leaderLeftInTerm == lastLeaderTerm && lastLeaderTerm + 1 == term
+                    ? OptionalInt.of(lastLeader) : OptionalInt.empty();
+            next.ifPresent(node -> {
+                lastLeader = node.id();
+                lastLeaderTerm = term;
+            });
             leader = next.filter(node -> !node.isSelf()).orElse(null);
             session = 0;
             inFlight = false;
@@ -283,7 +316,7 @@ public final class Shardos implements AutoCloseable {
             // it inherits as released waits for a confirmation already given.
             toConfirm.addAll(confirmed);
             if (selfLeads) {
-                lead(term);
+                lead(term, previousLeaderLeft);
             }
         }
         if (!selfLeads && leading) {
@@ -297,7 +330,7 @@ public final class Shardos implements AutoCloseable {
         pump();
     }
 
-    private void lead(long term) {
+    private void lead(long term, OptionalInt previousLeaderLeft) {
         leading = true;
         leadingTerm = term;
         if (handover == Handover.FENCED) {
@@ -306,7 +339,8 @@ public final class Shardos implements AutoCloseable {
             return;
         }
         long now = loop.nowNanos();
-        leases.elected(now, coordinator.members().stream().map(Node::id).collect(Collectors.toList()));
+        leases.elected(now, coordinator.members().stream().map(Node::id).collect(Collectors.toList()),
+                previousLeaderLeft);
         for (int shard : confirmed) {
             leases.released(shard, self);
         }
@@ -391,7 +425,7 @@ public final class Shardos implements AutoCloseable {
         Assignment next = target;
         long now = loop.nowNanos();
         if (handover == Handover.ACKNOWLEDGED && base != null) {
-            next = HandoverPlan.stage(base, target, leases::isReleased, node -> node != self && leases.expired(node, now))
+            next = HandoverPlan.stage(base, target, leases::isReleased, node -> node != self && confirmedSinceExpiry(node))
                     .build();
             if (HandoverPlan.sameShards(next, base) && !firstPlan) {
                 scheduleReplan(base, now);
@@ -431,6 +465,15 @@ public final class Shardos implements AutoCloseable {
     /**
      * A move waiting on an owner that neither confirms nor renews proceeds when that owner's lease runs out.
      */
+    /**
+     * A holder's shards may go elsewhere only once a quorum confirmed this leadership after its lease ran out: before,
+     * a successor this node has not heard of may have extended that lease.
+     */
+    private boolean confirmedSinceExpiry(int node) {
+        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
+        return confirmedAt.isPresent() && confirmedAt.getAsLong() > leases.expiresAt(node);
+    }
+
     private void scheduleReplan(Assignment view, long now) {
         if (handover != Handover.ACKNOWLEDGED) {
             return;
@@ -447,7 +490,7 @@ public final class Shardos implements AutoCloseable {
             loop.schedule(() -> {
                 replanAt = Long.MAX_VALUE;
                 assign("saw a lease run out");
-            }, Math.max(1, (soonest - now) / 1_000_000 + 1));
+            }, soonest > now ? (soonest - now) / 1_000_000 + 1 : CONFIRMATION_RETRY_MILLIS);
         }
     }
 
@@ -461,6 +504,9 @@ public final class Shardos implements AutoCloseable {
     // ------------------------------------------------------------------ membership
 
     private void onDeparted(int node) {
+        if (node == lastLeader) {
+            leaderLeftInTerm = lastLeaderTerm;
+        }
         silentSince.remove(node);
         leases.departed(node);
         if (gone.add(node)) {
@@ -638,6 +684,7 @@ public final class Shardos implements AutoCloseable {
     private void tick() {
         renewDue = true;
         releaseDeferred = false;
+        continueOwnLeaseWhileCatchingUp();
         refresh();
         pump();
         loop.schedule(this::tick, Math.max(1, leaseMillis / 3));
@@ -692,16 +739,42 @@ public final class Shardos implements AutoCloseable {
         Epoch heldEpoch = held == null ? null : held.epoch();
         int[] claimed = held == null ? new int[0] : held.ownedBy(self);
         long sentAt = loop.nowNanos();
+        long lease = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
         send(to, Protocol.renew(self, sentSession, sentSequence, heldEpoch), answer -> {
             if (answer.kind() == Protocol.Kind.RENEWED && echoes(answer, sentSession, sentSequence)) {
-                grant = new Grant(sentAt, claimed);
-                loop.schedule(this::refresh, (held == null ? leaseMillis : held.leaseMillis()) + 1);
+                extend(new Grant(sentAt + lease - answer.confirmedAgoNanos(), claimed));
+            } else if (answer.kind() == Protocol.Kind.PENDING && echoes(answer, sentSession, sentSequence)) {
+                Grant unbroken = grant;
+                if (unbroken != null && sentAt < unbroken.expiresAt) {
+                    extend(new Grant(sentAt + lease - answer.confirmedAgoNanos(), unbroken.shards));
+                }
             } else if (answer.kind() == Protocol.Kind.STALE && echoes(answer, sentSession, sentSequence)) {
                 onPublished(to, Epoch.of(term, 1));
             } else {
                 resetIfRefused(answer);
             }
         });
+    }
+
+    /**
+     * A leader catching up cannot renew with itself, so it gives itself what it answers others: an unbroken lease
+     * continues from its last quorum confirmation.
+     */
+    private void continueOwnLeaseWhileCatchingUp() {
+        Grant unbroken = grant;
+        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
+        if (!leading || planning || unbroken == null || confirmedAt.isEmpty()
+                || confirmedAt.getAsLong() >= unbroken.expiresAt) {
+            return;
+        }
+        Assignment held = current;
+        long lease = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
+        extend(new Grant(confirmedAt.getAsLong() + lease, unbroken.shards));
+    }
+
+    private void extend(Grant next) {
+        grant = next;
+        loop.schedule(this::refresh, Math.max(0, next.expiresAt - loop.nowNanos()) / 1_000_000 + 1);
     }
 
     private void send(Node to, byte[] request, java.util.function.Consumer<Protocol.Answer> onAnswer) {
@@ -767,9 +840,9 @@ public final class Shardos implements AutoCloseable {
 
     /**
      * A node the leader counts as gone is refused, which is how it is revoked: its lease then runs out on its own. A
-     * renewal is stale when the epoch it holds is unknown here or gives it a shard the leader's view does not, and
-     * while the leader is still catching up, because its view may be the older one: it vouches for nothing before it
-     * has planned, and the node keeps the lease the previous leader validated.
+     * renewal is stale when the epoch it holds is unknown here or gives it a shard the leader's view does not. A leader
+     * still catching up vouches for no shard, since its view may be the older one, and answers pending: the node's
+     * lease continues if unbroken, so a leader change stops nobody. Without a quorum confirmation to bound it, stale.
      */
     private byte[] renewal(Protocol.Request request) {
         int node = request.sender();
@@ -781,8 +854,18 @@ public final class Shardos implements AutoCloseable {
             checkReady();
             assign("heard node " + node + " renew");
         });
-        boolean fresh = request.epoch() == null || (planning && claimsStillHold(node, request.epoch()));
-        return Protocol.echo(fresh ? Protocol.Kind.RENEWED : Protocol.Kind.STALE, request.session(), request.sequence());
+        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
+        if (confirmedAt.isEmpty()) {
+            return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
+        }
+        long confirmedAgo = Math.max(0, loop.nowNanos() - confirmedAt.getAsLong());
+        if (request.epoch() == null || (planning && claimsStillHold(node, request.epoch()))) {
+            return Protocol.lease(Protocol.Kind.RENEWED, request.session(), request.sequence(), confirmedAgo);
+        }
+        if (!planning) {
+            return Protocol.lease(Protocol.Kind.PENDING, request.session(), request.sequence(), confirmedAgo);
+        }
+        return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
     }
 
     private boolean claimsStillHold(int node, Epoch heldEpoch) {

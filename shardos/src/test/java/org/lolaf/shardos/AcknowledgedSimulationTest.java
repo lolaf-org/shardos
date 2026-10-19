@@ -52,6 +52,95 @@ class AcknowledgedSimulationTest {
         assertThat(cluster.time.runUntil(cluster::converged, 2 * SECOND)).isTrue();
     }
 
+    /**
+     * A leader counts a departed node's lease as expired at once, which is safe only because closing stops it first.
+     */
+    @Test
+    void closing_a_node_stops_it_and_tells_the_listener_before_returning() {
+        SimCluster cluster = settled(7, 3);
+        int acting = cluster.node(3).ownedShards().length;
+
+        cluster.node(3).close();
+
+        assertThat(cluster.node(3).ownedShards()).isEmpty();
+        assertThat(cluster.node(3).leaseRemaining()).isEmpty();
+        assertThat(cluster.trace().get(cluster.trace().size() - 1)).contains("node 3#1").endsWith("-" + acting);
+    }
+
+    /**
+     * Whether the successor hears the leader leave before or after its own election is a race, so several seeds cover
+     * both orders. Two seconds allow for a late event; waiting out a lease would take ten.
+     */
+    @Test
+    void a_leader_that_stops_cleanly_has_its_shards_moved_without_waiting_out_a_lease() {
+        for (long seed = 1; seed <= 20; seed++) {
+            SimCluster cluster = settled(seed, 5);
+
+            cluster.stop(1);
+
+            assertThat(cluster.time.runUntil(cluster::converged, 2 * SECOND)).as("seed %s", seed).isTrue();
+        }
+    }
+
+    @Test
+    void a_leader_crash_stops_no_other_node_and_its_shards_wait_for_the_grace() {
+        SimCluster cluster = settled(4, 5);
+        int[] survivors = {2, 3, 4, 5};
+        int before = acting(cluster, survivors);
+
+        cluster.crash(1);
+
+        for (long waited = 0; waited < GRACE; waited += 100) {
+            assertThat(acting(cluster, survivors)).as("after %sms", waited).isEqualTo(before);
+            cluster.time.run(100);
+        }
+        assertThat(cluster.time.runUntil(cluster::converged, SimElection.PROBE_TIMEOUT_MILLIS + 2 * LEASE)).isTrue();
+    }
+
+    /**
+     * The old leader and one follower never hear of the election: the follower keeps renewing with a leader the
+     * cluster has replaced, which must not keep its lease alive past that leader's own.
+     */
+    @Test
+    void a_deposed_leader_cannot_keep_a_follower_acting_past_its_own_lease() {
+        SimCluster cluster = settled(5, 5);
+        cluster.election.hold(1);
+        cluster.election.hold(3);
+
+        cluster.election.silence(1);
+        cluster.election.silence(3);
+        cluster.time.run(LEASE + SECOND);
+
+        assertThat(cluster.node(3).ownedShards()).as("its lease ended with its leader's").isEmpty();
+        assertThat(cluster.time.runUntil(() -> cluster.node(2).assignment().get().ownedBy(3).length == 0,
+                SimElection.PROBE_TIMEOUT_MILLIS + GRACE + LEASE)).as("its shards moved, without overlap").isTrue();
+    }
+
+    @Test
+    void a_leader_whose_quorum_went_quiet_moves_no_expired_holders_shards() {
+        SimCluster cluster = settled(6, 5);
+        int[] held = cluster.node(1).assignment().get().ownedBy(4);
+        cluster.election.quorumQuiet(1);
+
+        cluster.crash(4);
+        cluster.time.run(SimElection.PROBE_TIMEOUT_MILLIS + GRACE + 2 * LEASE);
+
+        assertThat(cluster.node(1).assignment().get().ownedBy(4)).as("not even released yet").isEmpty();
+        for (int shard : held) {
+            assertThat(cluster.node(1).assignment().get().owner(shard)).as("shard %s", shard).isEmpty();
+        }
+        cluster.election.quorumHeard(1);
+        assertThat(cluster.time.runUntil(cluster::converged, SECOND)).as("moved once a quorum answered").isTrue();
+    }
+
+    private static int acting(SimCluster cluster, int... ids) {
+        int total = 0;
+        for (int id : ids) {
+            total += cluster.node(id).ownedShards().length;
+        }
+        return total;
+    }
+
     @Test
     void a_node_that_joins_takes_its_share_through_releases_without_overlap() {
         SimCluster cluster = settled(3, 3);
