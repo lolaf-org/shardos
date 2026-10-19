@@ -48,6 +48,15 @@ public final class Assignment {
 
     private final Epoch epoch;
     private final ShardCount shardCount;
+    /**
+     * How the leader that published this moves shards; every node must run the same.
+     */
+    private final Handover handover;
+    /**
+     * The leader's lease length, which every owner uses for its own lease so that none outlives the leader's wait.
+     * Zero for {@link Handover#FENCED}, which has no leases.
+     */
+    private final long leaseMillis;
     @Getter(AccessLevel.NONE)
     private final int[] owners;
     @Getter(AccessLevel.NONE)
@@ -58,6 +67,8 @@ public final class Assignment {
     private Assignment(Builder builder) {
         this.epoch = builder.epoch;
         this.shardCount = builder.shardCount;
+        this.handover = builder.handover;
+        this.leaseMillis = builder.leaseMillis;
         this.owners = builder.owners.clone();
         this.releasing = builder.releasing.clone();
         this.standbys = new int[builder.standbys.length][];
@@ -102,10 +113,11 @@ public final class Assignment {
     }
 
     /**
-     * The same shards under another epoch: a placement is computed before the election says which epoch publishes it.
+     * The same shards under the epoch and handover the leader publishes them with: a placement is computed before the
+     * election says which epoch publishes it.
      */
-    Assignment withEpoch(Epoch next) {
-        Builder builder = new Builder(next, shardCount);
+    Assignment stamped(Epoch next, Handover nextHandover, long nextLeaseMillis) {
+        Builder builder = new Builder(next, shardCount).handover(nextHandover, nextLeaseMillis);
         System.arraycopy(owners, 0, builder.owners, 0, owners.length);
         System.arraycopy(releasing, 0, builder.releasing, 0, releasing.length);
         for (int shard = 0; shard < standbys.length; shard++) {
@@ -146,6 +158,8 @@ public final class Assignment {
         private final int[] owners;
         private final int[] releasing;
         private final int[][] standbys;
+        private Handover handover = Handover.FENCED;
+        private long leaseMillis;
 
         private Builder(Epoch epoch, ShardCount shardCount) {
             if (epoch == null || shardCount == null) {
@@ -159,6 +173,21 @@ public final class Assignment {
             Arrays.fill(owners, NOBODY);
             Arrays.fill(releasing, NOBODY);
             Arrays.fill(standbys, new int[0]);
+        }
+
+        /**
+         * @param leaseMillis positive for {@link Handover#ACKNOWLEDGED}, and at most what 32 bits hold
+         */
+        public Builder handover(Handover handover, long leaseMillis) {
+            if (handover == null) {
+                throw new NullPointerException("handover");
+            }
+            if (leaseMillis < 0 || leaseMillis > 0xFFFF_FFFFL || (handover == Handover.ACKNOWLEDGED && leaseMillis == 0)) {
+                throw new IllegalArgumentException("lease of " + leaseMillis + "ms is not valid for " + handover);
+            }
+            this.handover = handover;
+            this.leaseMillis = leaseMillis;
+            return this;
         }
 
         public Builder owner(int shard, int node) {

@@ -112,6 +112,20 @@ class FollowerTest {
     }
 
     @Test
+    void an_assignment_published_under_another_handover_is_refused() throws InterruptedException {
+        leaderAnswers(() -> answer(Assignment.builder(Epoch.of(5, 1), SHARDS)
+                .handover(Handover.ACKNOWLEDGED, 10_000).owner(0, 2).build()));
+        follower.start();
+
+        coordinator.published(1, Epoch.of(5, 1));
+        await().atMost(5, TimeUnit.SECONDS).until(() -> fetches.get() == 1);
+        Thread.sleep(300);
+
+        assertThat(follower.assignment()).as("mixing two handovers would break both").isEmpty();
+        assertThat(fetches.get()).as("asking again cannot change the leader's mode").isEqualTo(1);
+    }
+
+    @Test
     void a_node_that_no_longer_leads_is_not_asked_again() throws InterruptedException {
         leaderAnswers(() -> bare(Protocol.Kind.NOT_LEADER));
         follower.start();

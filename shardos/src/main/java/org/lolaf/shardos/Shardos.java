@@ -50,6 +50,8 @@ public final class Shardos implements AutoCloseable {
 
     private final ShardsListener listener;
     private final Duration silenceGrace;
+    private final Handover handover;
+    private final long leaseMillis;
     private final Sessions sessions;
     private final Loop loop;
     private final int self;
@@ -72,6 +74,8 @@ public final class Shardos implements AutoCloseable {
         this.authenticator = builder.authenticator;
         this.listener = builder.listener;
         this.silenceGrace = builder.silenceGrace;
+        this.handover = builder.handover;
+        this.leaseMillis = builder.handover == Handover.ACKNOWLEDGED ? builder.leaseDuration.toMillis() : 0;
         this.self = coordinator.selfId();
         this.loop = builder.loop != null ? builder.loop : Loop.thread("shardos-" + self);
         this.sessions = new Sessions(builder.random != null ? builder.random : new SecureRandom());
@@ -184,7 +188,7 @@ public final class Shardos implements AutoCloseable {
             return;
         }
         wanted = null;
-        Assignment published = computed.withEpoch(epoch.get());
+        Assignment published = computed.stamped(epoch.get(), handover, leaseMillis);
         servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(published)));
         log.info("node {} {} and published {} over {} members", self, why, published, members.size());
         apply(published);
@@ -262,6 +266,13 @@ public final class Shardos implements AutoCloseable {
                 }
                 if (answer.kind() == Protocol.Kind.ASSIGNMENT) {
                     Assignment fetched = AssignmentCodec.decode(answer.payload());
+                    if (fetched.handover() != handover) {
+                        log.error("node {} is configured for a {} handover but leader {} publishes {}: every node of"
+                                        + " a cluster must use the same, so {} is not applied", self, handover,
+                                leader.id(), fetched.handover(), fetched.epoch());
+                        wanted = null;
+                        return;
+                    }
                     Epoch epoch = fetched.epoch();
                     if (epoch.term() == target.term() && epoch.version() >= target.version()) {
                         wanted = null;
@@ -371,6 +382,7 @@ public final class Shardos implements AutoCloseable {
         };
         private Duration silenceGrace = Duration.ofSeconds(30);
         private Handover handover = Handover.FENCED;
+        private Duration leaseDuration = Duration.ofSeconds(10);
         private Loop loop;
         private Random random;
 
@@ -382,6 +394,19 @@ public final class Shardos implements AutoCloseable {
          */
         public Builder handover(Handover handover) {
             this.handover = Objects.requireNonNull(handover, "handover");
+            return this;
+        }
+
+        /**
+         * How long an owner's lease lasts in an {@link Handover#ACKNOWLEDGED} handover, 10s by default; renewed every
+         * third of it. The leader's value is the one every node uses. Longer tolerates longer pauses without losing
+         * shards, and makes a crashed owner's shards wait longer before moving.
+         */
+        public Builder leaseDuration(Duration leaseDuration) {
+            if (leaseDuration.toMillis() < 1 || leaseDuration.toMillis() > 0xFFFF_FFFFL) {
+                throw new IllegalArgumentException("leaseDuration must be 1ms to 2^32ms, but was " + leaseDuration);
+            }
+            this.leaseDuration = leaseDuration;
             return this;
         }
 

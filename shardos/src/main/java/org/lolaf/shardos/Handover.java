@@ -26,5 +26,13 @@ public enum Handover {
      * for that shard: the new owner records its epoch there before working, and the old owner's late work then fails.
      * Needs no reply from the old owner and leaves no gap.
      */
-    FENCED
+    FENCED,
+
+    /**
+     * The old owner is told to release a shard, and the shard is granted to the new owner only once the old one has
+     * said it stopped, or its lease has expired. Two nodes never act on a shard at once, so the backend needs no
+     * fencing; the price is a gap while a shard moves. Every owner holds a lease it must keep renewing, and stops its
+     * shards on its own when it cannot.
+     */
+    ACKNOWLEDGED
 }

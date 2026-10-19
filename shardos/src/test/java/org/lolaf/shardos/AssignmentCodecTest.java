@@ -26,7 +26,7 @@ class AssignmentCodecTest {
 
     // Two shards: 0 owned by node 1 with node 2 standing by, 1 being released by node 3. Pinned because these are the
     // bytes nodes of different versions exchange.
-    private static final String GOLDEN = "53485244" + "01"
+    private static final String GOLDEN = "53485244" + "01" + "01" + "00000000"
             + "0000000000000007" + "0000000000000002" + "00000002"
             + "0001" + "ffff" + "01" + "0002"
             + "ffff" + "0003" + "00";
@@ -49,6 +49,18 @@ class AssignmentCodecTest {
     }
 
     @Test
+    void an_acknowledged_assignment_carries_its_lease() {
+        Assignment acknowledged = Assignment.builder(Epoch.of(7, 2), ShardCount.of(2))
+                .handover(Handover.ACKNOWLEDGED, 0xFFFF_FFFFL).owner(0, 1).releasing(1, 3).build();
+
+        Assignment decoded = AssignmentCodec.decode(AssignmentCodec.encode(acknowledged));
+
+        assertThat(decoded).isEqualTo(acknowledged);
+        assertThat(decoded.handover()).isEqualTo(Handover.ACKNOWLEDGED);
+        assertThat(decoded.leaseMillis()).as("read unsigned").isEqualTo(0xFFFF_FFFFL);
+    }
+
+    @Test
     void a_large_assignment_round_trips() {
         ShardCount count = ShardCount.of(ShardCount.MAX);
         Assignment.Builder builder = Assignment.builder(Epoch.of(Long.MAX_VALUE, Long.MAX_VALUE), count);
@@ -68,10 +80,11 @@ class AssignmentCodecTest {
         assertRefused(replace(good, 4, "02"), "format 2 is not supported");
         assertRefused(Arrays.copyOf(good, good.length - 1), "truncated");
         assertRefused(Arrays.copyOf(good, good.length + 1), "after the last shard");
-        assertRefused(replace(good, 21, "00000000"), "shard count");
-        assertRefused(replace(good, 21, "00ffffff"), "shard count");
-        assertRefused(replace(good, 29, "10"), "claims");
-        assertRefused(replace(good, 32, "0001"), "granted only once released");
+        assertRefused(replace(good, 26, "00000000"), "shard count");
+        assertRefused(replace(good, 26, "00ffffff"), "shard count");
+        assertRefused(replace(good, 34, "10"), "claims");
+        assertRefused(replace(good, 37, "0001"), "granted only once released");
+        assertRefused(replace(good, 5, "07"), "handover 7 is not known");
     }
 
     private static void assertRefused(byte[] bytes, String reason) {

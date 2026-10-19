@@ -27,10 +27,12 @@ import lombok.experimental.UtilityClass;
  * offset  size  field
  *      0     4  magic 'SHRD'
  *      4     1  format version, 1
- *      5     8  term
- *     13     8  version
- *     21     4  shard count
- *     25     -  per shard: owner u16, releasing u16, standby count u8, then a u16 per standby
+ *      5     1  handover: 1 fenced, 2 acknowledged
+ *      6     4  lease, milliseconds, u32; 0 when fenced
+ *     10     8  term
+ *     18     8  version
+ *     26     4  shard count
+ *     30     -  per shard: owner u16, releasing u16, standby count u8, then a u16 per standby
  * </pre>
  *
  * <p>Big-endian, node ids as u16 with {@code 0xFFFF} meaning nobody. A decoded assignment goes through the same
@@ -41,7 +43,7 @@ class AssignmentCodec {
 
     private static final int MAGIC = 0x53485244;
     private static final byte FORMAT_VERSION = 1;
-    private static final int HEADER_BYTES = 25;
+    private static final int HEADER_BYTES = 30;
     private static final int NOBODY_ON_THE_WIRE = 0xFFFF;
 
     static byte[] encode(Assignment assignment) {
@@ -53,6 +55,8 @@ class AssignmentCodec {
         ByteBuffer out = ByteBuffer.allocate(size);
         out.putInt(MAGIC);
         out.put(FORMAT_VERSION);
+        out.put((byte) (assignment.handover().ordinal() + 1));
+        out.putInt((int) assignment.leaseMillis());
         out.putLong(assignment.epoch().term());
         out.putLong(assignment.epoch().version());
         out.putInt(shards);
@@ -81,9 +85,15 @@ class AssignmentCodec {
             if (format != FORMAT_VERSION) {
                 throw new IllegalArgumentException("assignment format " + format + " is not supported");
             }
+            int handoverCode = in.get() & 0xFF;
+            if (handoverCode < 1 || handoverCode > Handover.values().length) {
+                throw new IllegalArgumentException("handover " + handoverCode + " is not known");
+            }
+            long leaseMillis = in.getInt() & 0xFFFF_FFFFL;
             Epoch epoch = Epoch.of(in.getLong(), in.getLong());
             ShardCount count = ShardCount.of(in.getInt());
-            Assignment.Builder builder = Assignment.builder(epoch, count);
+            Assignment.Builder builder = Assignment.builder(epoch, count)
+                    .handover(Handover.values()[handoverCode - 1], leaseMillis);
             for (int shard = 0; shard < count.value(); shard++) {
                 int owner = in.getShort() & 0xFFFF;
                 int releasing = in.getShort() & 0xFFFF;

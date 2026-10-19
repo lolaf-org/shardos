@@ -73,6 +73,14 @@ class AssignmentTest {
     }
 
     @Test
+    void an_acknowledged_handover_needs_a_lease_and_a_fenced_one_defaults_to_none() {
+        assertThat(builder.build().handover()).isEqualTo(Handover.FENCED);
+        assertThat(builder.build().leaseMillis()).isZero();
+        assertThatThrownBy(() -> builder.handover(Handover.ACKNOWLEDGED, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.handover(Handover.FENCED, -1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void an_assignment_is_not_changed_by_its_builder_or_by_what_it_hands_out() {
         Assignment assignment = builder.owner(0, 1).standbys(0, 2).build();
         builder.owner(0, 7);
