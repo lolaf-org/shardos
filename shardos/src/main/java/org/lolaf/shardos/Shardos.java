@@ -16,11 +16,15 @@
 package org.lolaf.shardos;
 
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ExecutorService;
+import java.util.OptionalInt;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import lombok.extern.slf4j.Slf4j;
@@ -39,12 +43,19 @@ public final class Shardos implements AutoCloseable {
     private final ShardCount shardCount;
     private final Placement placement;
     private final Authenticator authenticator;
+    private static final long FIRST_RETRY_MILLIS = 50;
+    private static final long LAST_RETRY_MILLIS = 2_000;
+
+    private final ShardsListener listener;
     private final Sessions sessions = new Sessions(new SecureRandom());
-    private final ExecutorService loop;
+    private final ScheduledExecutorService loop;
+    private final int self;
 
     private volatile boolean leading;
     private volatile byte[] servedAssignment;
     private volatile Assignment current;
+    private Epoch wanted;
+    private int attempts;
 
     private Shardos(Builder builder) {
         this.coordinator = builder.coordinator;
@@ -52,8 +63,9 @@ public final class Shardos implements AutoCloseable {
         this.shardCount = builder.shardCount;
         this.placement = builder.placement;
         this.authenticator = builder.authenticator;
-        int self = coordinator.selfId();
-        this.loop = Executors.newSingleThreadExecutor(runnable -> {
+        this.listener = builder.listener;
+        this.self = coordinator.selfId();
+        this.loop = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "shardos-" + self);
             thread.setDaemon(true);
             return thread;
@@ -65,7 +77,7 @@ public final class Shardos implements AutoCloseable {
     }
 
     public void start() {
-        transport.start(Node.self(coordinator.selfId()), this::answer);
+        transport.start(Node.self(self), this::answer);
         coordinator.listen(new Events());
     }
 
@@ -80,6 +92,35 @@ public final class Shardos implements AutoCloseable {
      */
     public Optional<Assignment> assignment() {
         return Optional.ofNullable(current);
+    }
+
+    /**
+     * The epoch of the assignment in force here: carry it with every action on a shard.
+     */
+    public Optional<Epoch> epoch() {
+        return assignment().map(Assignment::epoch);
+    }
+
+    public boolean owns(int shard) {
+        Assignment assignment = current;
+        return assignment != null && assignment.owner(shard).orElse(-1) == self;
+    }
+
+    public boolean owns(String key) {
+        return owns(shardCount.shardOf(key));
+    }
+
+    /**
+     * The node that owns a key's shard, empty before any assignment or while nobody owns it.
+     */
+    public OptionalInt owner(String key) {
+        Assignment assignment = current;
+        return assignment == null ? OptionalInt.empty() : assignment.owner(shardCount.shardOf(key));
+    }
+
+    public int[] ownedShards() {
+        Assignment assignment = current;
+        return assignment == null ? new int[0] : assignment.ownedBy(self);
     }
 
     private void onLeadership(Optional<Node> leader, long term) {
@@ -103,9 +144,102 @@ public final class Shardos implements AutoCloseable {
             leading = false;
             return;
         }
-        current = computed.withEpoch(epoch.get());
-        servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(current)));
-        log.info("node {} leads term {} and published {}", coordinator.selfId(), term, current);
+        wanted = null;
+        Assignment published = computed.withEpoch(epoch.get());
+        servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(published)));
+        log.info("node {} leads term {} and published {}", self, term, published);
+        apply(published);
+    }
+
+    private void onPublished(Node leader, Epoch epoch) {
+        if (leader.isSelf()) {
+            return;
+        }
+        Assignment held = current;
+        if ((held != null && !epoch.isAfter(held.epoch())) || (wanted != null && !epoch.isAfter(wanted))) {
+            return;
+        }
+        wanted = epoch;
+        attempts = 0;
+        fetch(leader, epoch);
+    }
+
+    private void fetch(Node leader, Epoch target) {
+        transport.request(leader, authenticator.sign(Protocol.fetch(self)))
+                .whenComplete((answer, failure) -> onLoop(() -> fetched(leader, target, answer, failure)));
+    }
+
+    /**
+     * Applies the answer if it is the assignment asked for, gives up when the node no longer leads, and otherwise
+     * tries again: a follower can be told of a publication before the leader stores it.
+     */
+    private void fetched(Node leader, Epoch target, byte[] signed, Throwable failure) {
+        if (!target.equals(wanted)) {
+            return;
+        }
+        String problem;
+        if (failure != null) {
+            problem = failure.toString();
+        } else {
+            try {
+                Protocol.Answer answer = Protocol.readAnswer(authenticator.verify(signed));
+                if (answer.kind() == Protocol.Kind.NOT_LEADER) {
+                    log.debug("node {} no longer leads; waiting for the next publication", leader.id());
+                    wanted = null;
+                    return;
+                }
+                if (answer.kind() == Protocol.Kind.ASSIGNMENT) {
+                    Assignment fetched = AssignmentCodec.decode(answer.payload());
+                    Epoch epoch = fetched.epoch();
+                    if (epoch.term() == target.term() && epoch.version() >= target.version()) {
+                        wanted = null;
+                        apply(fetched);
+                        return;
+                    }
+                    problem = "it served " + epoch + " where " + target + " was published";
+                } else {
+                    problem = "it answered " + answer.kind();
+                }
+            } catch (IllegalArgumentException refused) {
+                problem = refused.getMessage();
+            }
+        }
+        long delay = Math.min(LAST_RETRY_MILLIS, FIRST_RETRY_MILLIS << Math.min(attempts, 6));
+        attempts++;
+        log.debug("fetching {} from node {} failed ({}); retrying in {}ms", target, leader.id(), problem, delay);
+        try {
+            loop.schedule(() -> {
+                if (target.equals(wanted)) {
+                    fetch(leader, target);
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closed) {
+            // Shut down while waiting; nothing to retry for.
+        }
+    }
+
+    private void apply(Assignment next) {
+        Assignment previous = current;
+        current = next;
+        int[] now = next.ownedBy(self);
+        int[] before = previous == null ? new int[0] : previous.ownedBy(self);
+        int[] acquired = Arrays.stream(now).filter(shard -> Arrays.binarySearch(before, shard) < 0).toArray();
+        int[] released = Arrays.stream(before).filter(shard -> Arrays.binarySearch(now, shard) < 0).toArray();
+        log.info("node {} applied {}: {} shards, {} acquired, {} released", self, next.epoch(), now.length,
+                acquired.length, released.length);
+        try {
+            listener.onShardsChanged(acquired, released, next.epoch());
+        } catch (RuntimeException failure) {
+            log.error("a shards listener threw on {}; the assignment is applied regardless", next.epoch(), failure);
+        }
+    }
+
+    private void onLoop(Runnable task) {
+        try {
+            loop.execute(task);
+        } catch (RejectedExecutionException closed) {
+            // Closed: the event is for a node that has stopped.
+        }
     }
 
     private byte[] answer(byte[] signed) {
@@ -138,11 +272,12 @@ public final class Shardos implements AutoCloseable {
 
         @Override
         public void onLeadership(Optional<Node> leader, long term) {
-            loop.execute(() -> Shardos.this.onLeadership(leader, term));
+            onLoop(() -> Shardos.this.onLeadership(leader, term));
         }
 
         @Override
         public void onPublished(Node leader, Epoch epoch) {
+            onLoop(() -> Shardos.this.onPublished(leader, epoch));
         }
 
         @Override
@@ -165,8 +300,18 @@ public final class Shardos implements AutoCloseable {
         private ShardCount shardCount;
         private Placement placement = Placement.spread();
         private Authenticator authenticator;
+        private ShardsListener listener = (acquired, released, epoch) -> {
+        };
 
         private Builder() {
+        }
+
+        /**
+         * Told of every change to this node's shards. One listener, fixed at build time.
+         */
+        public Builder listener(ShardsListener listener) {
+            this.listener = Objects.requireNonNull(listener, "listener");
+            return this;
         }
 
         public Builder coordinator(Coordinator coordinator) {

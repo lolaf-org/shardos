@@ -76,6 +76,17 @@ final class ScriptedCoordinator implements Coordinator {
     }
 
     /**
+     * As if the leader's heartbeat had carried a newer version.
+     */
+    void published(int leader, Epoch epoch) {
+        listener.onPublished(Node.remote(leader, "node-" + leader), epoch);
+    }
+
+    void join(int member) {
+        members.add(Node.remote(member, "node-" + member));
+    }
+
+    /**
      * Leads in the listener's eyes while refusing to publish, as an election that moved on in between would.
      */
     void leadButLoseItBeforePublishing(long term) {
