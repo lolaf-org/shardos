@@ -16,11 +16,16 @@
 package org.lolaf.shardos;
 
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -47,6 +52,7 @@ public final class Shardos implements AutoCloseable {
     private static final long LAST_RETRY_MILLIS = 2_000;
 
     private final ShardsListener listener;
+    private final Duration silenceGrace;
     private final Sessions sessions = new Sessions(new SecureRandom());
     private final ScheduledExecutorService loop;
     private final int self;
@@ -56,6 +62,10 @@ public final class Shardos implements AutoCloseable {
     private volatile Assignment current;
     private Epoch wanted;
     private int attempts;
+    private long leadingTerm;
+    private final Set<Integer> gone = new HashSet<>();
+    private final Map<Integer, Long> silentSince = new HashMap<>();
+    private long silences;
 
     private Shardos(Builder builder) {
         this.coordinator = builder.coordinator;
@@ -64,6 +74,7 @@ public final class Shardos implements AutoCloseable {
         this.placement = builder.placement;
         this.authenticator = builder.authenticator;
         this.listener = builder.listener;
+        this.silenceGrace = builder.silenceGrace;
         this.self = coordinator.selfId();
         this.loop = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "shardos-" + self);
@@ -136,8 +147,22 @@ public final class Shardos implements AutoCloseable {
 
     private void lead(long term) {
         leading = true;
-        List<Member> members = coordinator.members().stream().map(node -> Member.of(node.id())).collect(Collectors.toList());
-        Assignment computed = placement.place(Epoch.of(term, 0), shardCount, members, Optional.ofNullable(current));
+        leadingTerm = term;
+        assign("leads term " + term);
+    }
+
+    /**
+     * Places the shards over the members still present and publishes the result. Only the leader assigns.
+     */
+    private void assign(String why) {
+        if (!leading) {
+            return;
+        }
+        List<Member> members = coordinator.members().stream()
+                .filter(node -> !gone.contains(node.id()))
+                .map(node -> Member.of(node.id()))
+                .collect(Collectors.toList());
+        Assignment computed = placement.place(Epoch.of(leadingTerm, 0), shardCount, members, Optional.ofNullable(current));
         Optional<Epoch> epoch = coordinator.publish();
         if (epoch.isEmpty()) {
             // Leadership ended between being told and publishing; the next leader assigns.
@@ -147,8 +172,45 @@ public final class Shardos implements AutoCloseable {
         wanted = null;
         Assignment published = computed.withEpoch(epoch.get());
         servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(published)));
-        log.info("node {} leads term {} and published {}", self, term, published);
+        log.info("node {} {} and published {} over {} members", self, why, published, members.size());
         apply(published);
+    }
+
+    private void onDeparted(int node) {
+        silentSince.remove(node);
+        if (gone.add(node)) {
+            assign("saw node " + node + " leave");
+        }
+    }
+
+    /**
+     * Silence moves nothing until it has lasted the grace period: a paused node looks exactly like a dead one, and
+     * moving its shards on every pause would reshuffle them for nothing. A node that flaps restarts the wait.
+     */
+    private void onUnreachable(int node) {
+        if (gone.contains(node)) {
+            return;
+        }
+        long silence = ++silences;
+        silentSince.put(node, silence);
+        try {
+            loop.schedule(() -> {
+                if (Long.valueOf(silence).equals(silentSince.get(node))) {
+                    silentSince.remove(node);
+                    gone.add(node);
+                    assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
+                }
+            }, silenceGrace.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closed) {
+            // Closed: nothing to wait for.
+        }
+    }
+
+    private void onReachable(int node) {
+        silentSince.remove(node);
+        if (gone.remove(node)) {
+            assign("saw node " + node + " come back");
+        }
     }
 
     private void onPublished(Node leader, Epoch epoch) {
@@ -282,14 +344,17 @@ public final class Shardos implements AutoCloseable {
 
         @Override
         public void onDeparted(int nodeId) {
+            onLoop(() -> Shardos.this.onDeparted(nodeId));
         }
 
         @Override
         public void onUnreachable(int nodeId) {
+            onLoop(() -> Shardos.this.onUnreachable(nodeId));
         }
 
         @Override
         public void onReachable(int nodeId) {
+            onLoop(() -> Shardos.this.onReachable(nodeId));
         }
     }
 
@@ -302,8 +367,22 @@ public final class Shardos implements AutoCloseable {
         private Authenticator authenticator;
         private ShardsListener listener = (acquired, released, epoch) -> {
         };
+        private Duration silenceGrace = Duration.ofSeconds(30);
 
         private Builder() {
+        }
+
+        /**
+         * How long a member may stay unreachable before its shards move, 30s by default. Keep it well above the
+         * election's own probe timeout and the longest pause expected: a member that announces its departure is
+         * reassigned at once whatever this is.
+         */
+        public Builder silenceGrace(Duration silenceGrace) {
+            if (silenceGrace.isNegative() || silenceGrace.isZero()) {
+                throw new IllegalArgumentException("silenceGrace must be positive, but was " + silenceGrace);
+            }
+            this.silenceGrace = silenceGrace;
+            return this;
         }
 
         /**

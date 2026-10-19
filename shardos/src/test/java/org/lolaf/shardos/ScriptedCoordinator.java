@@ -82,6 +82,25 @@ final class ScriptedCoordinator implements Coordinator {
         listener.onPublished(Node.remote(leader, "node-" + leader), epoch);
     }
 
+    void departed(int member) {
+        listener.onDeparted(member);
+    }
+
+    void unreachable(int member) {
+        listener.onUnreachable(member);
+    }
+
+    void reachable(int member) {
+        listener.onReachable(member);
+    }
+
+    /**
+     * How many times the current leadership published.
+     */
+    long publications() {
+        return version.get();
+    }
+
     void join(int member) {
         members.add(Node.remote(member, "node-" + member));
     }
