@@ -15,9 +15,9 @@
  */
 package org.lolaf.shardos;
 
-import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Random;
 
 /**
  * The leader's current session with each follower, which is what makes a recorded request worthless.
@@ -27,10 +27,14 @@ import java.util.Map;
  */
 final class Sessions {
 
-    private final SecureRandom random;
+    private final Random random;
     private final Map<Integer, long[]> current = new HashMap<>();
 
-    Sessions(SecureRandom random) {
+    /**
+     * @param random only has to make a new session differ from the old ones, since every request is signed anyway;
+     *               seeded in the simulation so a run repeats exactly
+     */
+    Sessions(Random random) {
         this.random = random;
     }
 

@@ -1,0 +1,68 @@
+/*
+ * Copyright © 2026 Lolaf.org
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.lolaf.shardos;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The one thread a node's state changes on. An interface so the simulation can run every node on a virtual clock and
+ * production on a real one, through the same code.
+ *
+ * <p>Both methods ignore a task given after {@link #shutdown()}: an event arriving for a stopped node has nothing to do.
+ */
+interface Loop {
+
+    void execute(Runnable task);
+
+    void schedule(Runnable task, long delayMillis);
+
+    void shutdown();
+
+    static Loop thread(String name) {
+        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, name);
+            thread.setDaemon(true);
+            return thread;
+        });
+        return new Loop() {
+            @Override
+            public void execute(Runnable task) {
+                try {
+                    executor.execute(task);
+                } catch (RejectedExecutionException stopped) {
+                    // Stopped: see the interface.
+                }
+            }
+
+            @Override
+            public void schedule(Runnable task, long delayMillis) {
+                try {
+                    executor.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException stopped) {
+                    // Stopped: see the interface.
+                }
+            }
+
+            @Override
+            public void shutdown() {
+                executor.shutdownNow();
+            }
+        };
+    }
+}

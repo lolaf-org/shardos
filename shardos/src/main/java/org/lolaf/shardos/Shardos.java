@@ -16,6 +16,7 @@
 package org.lolaf.shardos;
 
 import java.security.SecureRandom;
+import java.util.Random;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -26,10 +27,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import lombok.extern.slf4j.Slf4j;
@@ -53,8 +50,8 @@ public final class Shardos implements AutoCloseable {
 
     private final ShardsListener listener;
     private final Duration silenceGrace;
-    private final Sessions sessions = new Sessions(new SecureRandom());
-    private final ScheduledExecutorService loop;
+    private final Sessions sessions;
+    private final Loop loop;
     private final int self;
 
     private volatile boolean leading;
@@ -76,11 +73,8 @@ public final class Shardos implements AutoCloseable {
         this.listener = builder.listener;
         this.silenceGrace = builder.silenceGrace;
         this.self = coordinator.selfId();
-        this.loop = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "shardos-" + self);
-            thread.setDaemon(true);
-            return thread;
-        });
+        this.loop = builder.loop != null ? builder.loop : Loop.thread("shardos-" + self);
+        this.sessions = new Sessions(builder.random != null ? builder.random : new SecureRandom());
     }
 
     public static Builder builder() {
@@ -94,7 +88,7 @@ public final class Shardos implements AutoCloseable {
 
     @Override
     public void close() {
-        loop.shutdownNow();
+        loop.shutdown();
         transport.close();
     }
 
@@ -193,17 +187,13 @@ public final class Shardos implements AutoCloseable {
         }
         long silence = ++silences;
         silentSince.put(node, silence);
-        try {
-            loop.schedule(() -> {
-                if (Long.valueOf(silence).equals(silentSince.get(node))) {
-                    silentSince.remove(node);
-                    gone.add(node);
-                    assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
-                }
-            }, silenceGrace.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException closed) {
-            // Closed: nothing to wait for.
-        }
+        loop.schedule(() -> {
+            if (Long.valueOf(silence).equals(silentSince.get(node))) {
+                silentSince.remove(node);
+                gone.add(node);
+                assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
+            }
+        }, silenceGrace.toMillis());
     }
 
     private void onReachable(int node) {
@@ -269,15 +259,11 @@ public final class Shardos implements AutoCloseable {
         long delay = Math.min(LAST_RETRY_MILLIS, FIRST_RETRY_MILLIS << Math.min(attempts, 6));
         attempts++;
         log.debug("fetching {} from node {} failed ({}); retrying in {}ms", target, leader.id(), problem, delay);
-        try {
-            loop.schedule(() -> {
-                if (target.equals(wanted)) {
-                    fetch(leader, target);
-                }
-            }, delay, TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException closed) {
-            // Shut down while waiting; nothing to retry for.
-        }
+        loop.schedule(() -> {
+            if (target.equals(wanted)) {
+                fetch(leader, target);
+            }
+        }, delay);
     }
 
     private void apply(Assignment next) {
@@ -297,11 +283,7 @@ public final class Shardos implements AutoCloseable {
     }
 
     private void onLoop(Runnable task) {
-        try {
-            loop.execute(task);
-        } catch (RejectedExecutionException closed) {
-            // Closed: the event is for a node that has stopped.
-        }
+        loop.execute(task);
     }
 
     private byte[] answer(byte[] signed) {
@@ -368,6 +350,8 @@ public final class Shardos implements AutoCloseable {
         private ShardsListener listener = (acquired, released, epoch) -> {
         };
         private Duration silenceGrace = Duration.ofSeconds(30);
+        private Loop loop;
+        private Random random;
 
         private Builder() {
         }
@@ -435,6 +419,22 @@ public final class Shardos implements AutoCloseable {
          */
         public Builder unauthenticated() {
             this.authenticator = Authenticator.disabled();
+            return this;
+        }
+
+        /**
+         * The simulation's clock instead of a thread of its own.
+         */
+        Builder loop(Loop loop) {
+            this.loop = loop;
+            return this;
+        }
+
+        /**
+         * A seeded source for session ids, so a simulated run repeats exactly.
+         */
+        Builder random(Random random) {
+            this.random = random;
             return this;
         }
 
