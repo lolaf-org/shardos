@@ -40,6 +40,10 @@ final class SimTime {
         return now;
     }
 
+    long nowNanos() {
+        return now * 1_000_000;
+    }
+
     Random random() {
         return random;
     }

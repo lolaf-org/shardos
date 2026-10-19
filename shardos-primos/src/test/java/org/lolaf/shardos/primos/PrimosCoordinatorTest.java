@@ -71,6 +71,9 @@ class PrimosCoordinatorTest {
         await().atMost(10, TimeUnit.SECONDS).until(() -> events.stream().anyMatch(e -> e.startsWith("leader self")));
 
         Epoch published = coordinator.publish().orElseThrow(AssertionError::new);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> coordinator.leadershipConfirmedNanos().isPresent());
+        assertThat(System.nanoTime() - coordinator.leadershipConfirmedNanos().getAsLong())
+                .as("a single node confirms itself, on System.nanoTime's base").isBetween(0L, 1_000_000_000L);
 
         assertThat(published.version()).isEqualTo(1);
         await().atMost(5, TimeUnit.SECONDS)

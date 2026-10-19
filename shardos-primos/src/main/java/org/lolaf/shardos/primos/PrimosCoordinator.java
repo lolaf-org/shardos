@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import org.lolaf.primos.Leader;
 import org.lolaf.primos.Peer;
@@ -72,6 +73,11 @@ public final class PrimosCoordinator implements Coordinator {
     @Override
     public Optional<Epoch> publish() {
         return node.publishChange().map(published -> Epoch.of(published.term(), published.version()));
+    }
+
+    @Override
+    public OptionalLong leadershipConfirmedNanos() {
+        return node.leadershipConfirmedNanos();
     }
 
     @Override

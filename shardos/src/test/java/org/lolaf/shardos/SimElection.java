@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -35,6 +36,7 @@ final class SimElection {
 
     static final long HEARTBEAT_MAX_MILLIS = 50;
     static final long ELECTION_MILLIS = 600;
+    static final long ELECTION_TIMEOUT_MIN_MILLIS = 300;
     static final long PROBE_TIMEOUT_MILLIS = 3_000;
     static final int LATE_MAX_MILLIS = 1_000;
 
@@ -43,6 +45,7 @@ final class SimElection {
     private final Map<Integer, CoordinatorListener> listeners = new HashMap<>();
     private final Set<Integer> live = new HashSet<>();
     private final Map<Integer, List<Consumer<CoordinatorListener>>> held = new HashMap<>();
+    private final Map<Integer, Long> confirmationFrozenAt = new HashMap<>();
     private long term;
     private int leader = -1;
     private long version;
@@ -74,6 +77,11 @@ final class SimElection {
             }
 
             @Override
+            public OptionalLong leadershipConfirmedNanos() {
+                return SimElection.this.confirmed(id);
+            }
+
+            @Override
             public void listen(CoordinatorListener listener) {
                 join(id, listener);
             }
@@ -89,6 +97,12 @@ final class SimElection {
     }
 
     void elect(int id) {
+        if (leader >= 0 && leader != id && live.contains(leader)) {
+            // What primos guarantees of a leader replaced while still running: its quorum stopped answering it at
+            // least an election timeout before its successor was elected.
+            confirmationFrozenAt.put(leader, time.nowNanos() - ELECTION_TIMEOUT_MIN_MILLIS * 1_000_000);
+        }
+        confirmationFrozenAt.remove(id);
         term++;
         leader = id;
         version = 0;
@@ -153,6 +167,14 @@ final class SimElection {
             candidates.sort(null);
             elect(candidates.get(time.random().nextInt(candidates.size())));
         }
+    }
+
+    private OptionalLong confirmed(int id) {
+        if (id == leader && live.contains(id)) {
+            return OptionalLong.of(time.nowNanos());
+        }
+        Long frozen = confirmationFrozenAt.get(id);
+        return frozen == null ? OptionalLong.empty() : OptionalLong.of(frozen);
     }
 
     private Optional<Epoch> publish(int id) {

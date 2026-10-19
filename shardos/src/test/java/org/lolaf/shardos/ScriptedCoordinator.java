@@ -18,6 +18,7 @@ package org.lolaf.shardos;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -57,6 +58,11 @@ final class ScriptedCoordinator implements Coordinator {
             return Optional.empty();
         }
         return Optional.of(Epoch.of(term, version.incrementAndGet()));
+    }
+
+    @Override
+    public OptionalLong leadershipConfirmedNanos() {
+        return leadingTerm < 0 ? OptionalLong.empty() : OptionalLong.of(System.nanoTime());
     }
 
     @Override

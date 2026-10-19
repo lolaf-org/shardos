@@ -17,6 +17,7 @@ package org.lolaf.shardos;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * The control plane shardos runs on: a leader election that names one leader per term, knows the members, and can
@@ -38,6 +39,13 @@ public interface Coordinator {
      * @return the epoch the change is published under, or empty when this node is not leading
      */
     Optional<Epoch> publish();
+
+    /**
+     * While this node leads, the instant, on {@link System#nanoTime()}'s base, by which a quorum had last confirmed
+     * it; empty otherwise. A leader cannot renew its own lease, so its lease runs from here, and must not outlive the
+     * leadership: a successor may be elected no sooner than an election timeout after this.
+     */
+    OptionalLong leadershipConfirmedNanos();
 
     /**
      * Registers the one listener shardos uses. Called back on the election's own thread, so it must not block.

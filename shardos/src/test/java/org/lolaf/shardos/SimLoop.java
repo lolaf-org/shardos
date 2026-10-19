@@ -47,4 +47,9 @@ final class SimLoop implements Loop {
     public void shutdown() {
         stopped = true;
     }
+
+    @Override
+    public long nowNanos() {
+        return time.nowNanos();
+    }
 }

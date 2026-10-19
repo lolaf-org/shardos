@@ -34,6 +34,11 @@ interface Loop {
 
     void shutdown();
 
+    /**
+     * Monotonic, on {@link System#nanoTime()}'s base, as the coordinator's leadership confirmation is.
+     */
+    long nowNanos();
+
     static Loop thread(String name) {
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, name);
@@ -62,6 +67,11 @@ interface Loop {
             @Override
             public void shutdown() {
                 executor.shutdownNow();
+            }
+
+            @Override
+            public long nowNanos() {
+                return System.nanoTime();
             }
         };
     }
