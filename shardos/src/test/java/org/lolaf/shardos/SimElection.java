@@ -46,6 +46,7 @@ final class SimElection {
     private final Set<Integer> live = new HashSet<>();
     private final Map<Integer, List<Consumer<CoordinatorListener>>> held = new HashMap<>();
     private final Map<Integer, Long> confirmationFrozenAt = new HashMap<>();
+    private final Set<Integer> silenced = new HashSet<>();
     private long term;
     private int leader = -1;
     private long version;
@@ -115,7 +116,12 @@ final class SimElection {
     void crash(int id) {
         leave(id);
         for (int node : List.copyOf(live)) {
-            time.at(PROBE_TIMEOUT_MILLIS, () -> tell(node, listener -> listener.onUnreachable(id)));
+            // Primos measures reachability by probes, so a node back before the probe timeout is never reported down.
+            time.at(PROBE_TIMEOUT_MILLIS, () -> {
+                if (!live.contains(id)) {
+                    tell(node, listener -> listener.onUnreachable(id));
+                }
+            });
         }
         if (leader == id) {
             leader = -1;
@@ -123,10 +129,55 @@ final class SimElection {
         }
     }
 
+    /**
+     * The election stops hearing a node that is still running, as a long pause or a cut network looks: its peers
+     * notice after the probe timeout, and if it led, a successor is elected.
+     */
+    void silence(int id) {
+        silenced.add(id);
+        for (int node : List.copyOf(live)) {
+            if (node != id) {
+                time.at(PROBE_TIMEOUT_MILLIS, () -> {
+                    if (silenced.contains(id)) {
+                        tell(node, listener -> listener.onUnreachable(id));
+                    }
+                });
+            }
+        }
+        if (leader == id) {
+            time.at(ELECTION_MILLIS, () -> {
+                List<Integer> candidates = candidates();
+                if (!candidates.isEmpty() && leader == id) {
+                    elect(candidates.get(time.random().nextInt(candidates.size())));
+                }
+            });
+        }
+    }
+
+    /**
+     * The election hears the node again.
+     */
+    void unsilence(int id) {
+        silenced.remove(id);
+        for (int node : List.copyOf(live)) {
+            if (node != id) {
+                deliver(node, listener -> listener.onReachable(id));
+            }
+        }
+        if (leader < 0) {
+            time.at(ELECTION_MILLIS, this::electAnyone);
+        }
+    }
+
     void stop(int id) {
         leave(id);
         for (int node : List.copyOf(live)) {
-            deliver(node, listener -> listener.onDeparted(id));
+            // Primos reports a departure only while the peer is still down; one back already is reported up instead.
+            deliver(node, listener -> {
+                if (!live.contains(id)) {
+                    listener.onDeparted(id);
+                }
+            });
         }
         if (leader == id) {
             leader = -1;
@@ -162,11 +213,20 @@ final class SimElection {
     }
 
     private void electAnyone() {
-        if (leader < 0 && !live.isEmpty()) {
-            List<Integer> candidates = new ArrayList<>(live);
-            candidates.sort(null);
+        List<Integer> candidates = candidates();
+        if (leader < 0 && !candidates.isEmpty()) {
             elect(candidates.get(time.random().nextInt(candidates.size())));
         }
+    }
+
+    /**
+     * A silenced node cannot win an election: nobody hears its vote requests, as with a real pause.
+     */
+    private List<Integer> candidates() {
+        List<Integer> candidates = new ArrayList<>(live);
+        candidates.removeAll(silenced);
+        candidates.sort(null);
+        return candidates;
     }
 
     private OptionalLong confirmed(int id) {

@@ -33,11 +33,16 @@ final class SimInvariants {
         final int id;
         final int incarnation;
         final Optional<Assignment> held;
+        /**
+         * The shards the node may act on: assigned to it and, with an acknowledged handover, under a live lease.
+         */
+        final int[] acting;
 
-        View(int id, int incarnation, Optional<Assignment> held) {
+        View(int id, int incarnation, Optional<Assignment> held, int[] acting) {
             this.id = id;
             this.incarnation = incarnation;
             this.held = held;
+            this.acting = acting;
         }
     }
 
@@ -73,14 +78,11 @@ final class SimInvariants {
         if (exclusiveOwnership) {
             Map<Integer, Integer> ownerOf = new HashMap<>();
             for (View view : views) {
-                if (view.held.isEmpty()) {
-                    continue;
-                }
-                for (int shard : view.held.get().ownedBy(view.id)) {
+                for (int shard : view.acting) {
                     Integer other = ownerOf.putIfAbsent(shard, view.id);
                     if (other != null) {
-                        throw new AssertionError("shard " + shard + " is owned by node " + other + " and node " + view.id
-                                + " at once");
+                        throw new AssertionError("shard " + shard + " is acted on by node " + other + " and node "
+                                + view.id + " at once");
                     }
                 }
             }

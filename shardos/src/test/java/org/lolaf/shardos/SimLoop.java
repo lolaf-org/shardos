@@ -22,6 +22,7 @@ final class SimLoop implements Loop {
 
     private final SimTime time;
     private boolean stopped;
+    private java.util.List<Runnable> frozen;
 
     SimLoop(SimTime time) {
         this.time = time;
@@ -36,10 +37,36 @@ final class SimLoop implements Loop {
     public void schedule(Runnable task, long delayMillis) {
         if (!stopped) {
             time.at(delayMillis, () -> {
-                if (!stopped) {
+                if (stopped) {
+                    return;
+                }
+                if (frozen != null) {
+                    frozen.add(task);
+                } else {
                     task.run();
                 }
             });
+        }
+    }
+
+    /**
+     * Stops running anything, as a stop-the-world pause does: what falls due waits for {@link #thaw()}.
+     */
+    void freeze() {
+        if (frozen == null) {
+            frozen = new java.util.ArrayList<>();
+        }
+    }
+
+    /**
+     * Runs what fell due while frozen, as a node waking from a pause does, in order and on the clock as it now reads.
+     */
+    void thaw() {
+        java.util.List<Runnable> due = frozen;
+        frozen = null;
+        if (due != null) {
+            // One step, in order: a thread that wakes runs its queue as it was queued.
+            schedule(() -> due.forEach(Runnable::run), 0);
         }
     }
 

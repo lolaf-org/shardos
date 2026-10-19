@@ -23,14 +23,40 @@ import org.junit.jupiter.api.Test;
 class ProtocolTest {
 
     @Test
-    void requests_and_answers_read_back() {
-        assertThat(Protocol.readRequest(Protocol.fetch(7))).isEqualTo(new Protocol.Request(Protocol.Kind.FETCH, 7, 0));
-        assertThat(Protocol.readRequest(Protocol.hello(65_534, -1)))
-                .isEqualTo(new Protocol.Request(Protocol.Kind.HELLO, 65_534, -1));
+    void requests_read_back() {
+        Protocol.Request fetch = Protocol.readRequest(Protocol.fetch(7));
+        assertThat(fetch.kind()).isEqualTo(Protocol.Kind.FETCH);
+        assertThat(fetch.sender()).isEqualTo(7);
+        assertThat(Protocol.readRequest(Protocol.held(8)).kind()).isEqualTo(Protocol.Kind.HELD);
+
+        Protocol.Request hello = Protocol.readRequest(Protocol.hello(65_534, -1));
+        assertThat(hello.sender()).isEqualTo(65_534);
+        assertThat(hello.nonce()).isEqualTo(-1);
+
+        Protocol.Request renew = Protocol.readRequest(Protocol.renew(3, 11, 12, Epoch.of(5, 6)));
+        assertThat(renew.kind()).isEqualTo(Protocol.Kind.RENEW);
+        assertThat(renew.session()).isEqualTo(11);
+        assertThat(renew.sequence()).isEqualTo(12);
+        assertThat(renew.epoch()).isEqualTo(Epoch.of(5, 6));
+        assertThat(Protocol.readRequest(Protocol.renew(3, 11, 13, null)).epoch()).as("nothing held yet").isNull();
+
+        Protocol.Request release = Protocol.readRequest(Protocol.release(4, 21, 22, Epoch.of(5, 7), new int[] {0, 65_535}));
+        assertThat(release.epoch()).isEqualTo(Epoch.of(5, 7));
+        assertThat(release.shards()).containsExactly(0, 65_535);
+    }
+
+    @Test
+    void answers_read_back_with_what_identifies_their_request() {
         Protocol.Answer session = Protocol.readAnswer(Protocol.session(11, 22));
         assertThat(session.kind()).isEqualTo(Protocol.Kind.SESSION);
         assertThat(session.nonce()).isEqualTo(11);
         assertThat(session.session()).isEqualTo(22);
+        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.RENEWED, Protocol.Kind.STALE, Protocol.Kind.RELEASED}) {
+            Protocol.Answer echo = Protocol.readAnswer(Protocol.echo(kind, 31, 32));
+            assertThat(echo.kind()).isEqualTo(kind);
+            assertThat(echo.session()).isEqualTo(31);
+            assertThat(echo.sequence()).isEqualTo(32);
+        }
         assertThat(Protocol.readAnswer(Protocol.assignment(new byte[] {1, 2, 3})).payload()).containsExactly(1, 2, 3);
         assertThat(Protocol.readAnswer(Protocol.bare(Protocol.Kind.NOT_LEADER)).kind()).isEqualTo(Protocol.Kind.NOT_LEADER);
     }
@@ -39,11 +65,14 @@ class ProtocolTest {
     void malformed_messages_are_refused() {
         assertThatThrownBy(() -> Protocol.readRequest(new byte[0])).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {2, 1, 0, 1})).hasMessageContaining("version 2");
-        assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 9, 0, 1})).hasMessageContaining("unknown");
+        assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 99, 0, 1})).hasMessageContaining("unknown");
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 2, 0, 1})).hasMessageContaining("truncated");
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 1, 0, 1, 0})).hasMessageContaining("unexpected");
         assertThatThrownBy(() -> Protocol.readRequest(Protocol.bare(Protocol.Kind.REFUSED)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> Protocol.readAnswer(Protocol.fetch(1))).hasMessageContaining("not an answer");
+        byte[] release = Protocol.release(4, 21, 22, Epoch.of(5, 7), new int[] {1});
+        release[37] = (byte) 0x7F;
+        assertThatThrownBy(() -> Protocol.readRequest(release)).hasMessageContaining("claims");
     }
 }

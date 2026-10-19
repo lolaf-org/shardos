@@ -26,12 +26,20 @@ import lombok.experimental.UtilityClass;
  * The messages inside a transport's bytes, before signing.
  *
  * <pre>
- * request  version u8, kind u8, sender u16, then: FETCH nothing; HELLO a u64 nonce
- * answer   version u8, kind u8, then: ASSIGNMENT the assignment's bytes; SESSION the u64 nonce, then the u64 session;
- *          NONE_YET, NOT_LEADER and REFUSED nothing
+ * request  version u8, kind u8, sender u16, then:
+ *            FETCH, HELD   nothing
+ *            HELLO         nonce u64
+ *            RENEW         session u64, sequence u64, held u8 (0 none, 1 an epoch), term u64, version u64
+ *            RELEASE       session u64, sequence u64, term u64, version u64, count u16, then a u16 per shard
+ * answer   version u8, kind u8, then:
+ *            ASSIGNMENT    the assignment's bytes
+ *            SESSION       nonce u64, session u64
+ *            RENEWED, STALE, RELEASED   session u64, sequence u64
+ *            NONE_YET, NOT_LEADER, REFUSED   nothing
  * </pre>
  *
- * <p>The HELLO nonce is echoed so a follower knows the session it is given answers its own HELLO, not a replayed one.
+ * <p>An answer that belongs to a request echoes what identifies it, the HELLO nonce or the session and sequence, so a
+ * replayed answer cannot pass for the one awaited.
  */
 @UtilityClass
 class Protocol {
@@ -39,7 +47,7 @@ class Protocol {
     static final byte VERSION = 1;
 
     enum Kind {
-        FETCH, HELLO, ASSIGNMENT, NONE_YET, NOT_LEADER, SESSION, REFUSED;
+        FETCH, HELLO, ASSIGNMENT, NONE_YET, NOT_LEADER, SESSION, REFUSED, HELD, RENEW, RENEWED, STALE, RELEASE, RELEASED;
 
         static Kind of(byte code) {
             Kind[] kinds = values();
@@ -59,6 +67,13 @@ class Protocol {
         Kind kind;
         int sender;
         long nonce;
+        long session;
+        long sequence;
+        /**
+         * The epoch the sender holds (RENEW, possibly null) or releases under (RELEASE).
+         */
+        Epoch epoch;
+        int[] shards;
     }
 
     @Value
@@ -66,16 +81,35 @@ class Protocol {
         Kind kind;
         long nonce;
         long session;
+        long sequence;
         byte[] payload;
     }
 
     static byte[] fetch(int sender) {
-        return request(Kind.FETCH, sender).array();
+        return header(4, Kind.FETCH, sender).array();
+    }
+
+    static byte[] held(int sender) {
+        return header(4, Kind.HELD, sender).array();
     }
 
     static byte[] hello(int sender, long nonce) {
-        ByteBuffer out = request(Kind.HELLO, sender);
-        out.putLong(nonce);
+        return header(12, Kind.HELLO, sender).putLong(nonce).array();
+    }
+
+    static byte[] renew(int sender, long session, long sequence, Epoch held) {
+        ByteBuffer out = header(37, Kind.RENEW, sender).putLong(session).putLong(sequence);
+        out.put((byte) (held == null ? 0 : 1));
+        out.putLong(held == null ? 0 : held.term()).putLong(held == null ? 0 : held.version());
+        return out.array();
+    }
+
+    static byte[] release(int sender, long session, long sequence, Epoch epoch, int[] shards) {
+        ByteBuffer out = header(38 + 2 * shards.length, Kind.RELEASE, sender).putLong(session).putLong(sequence);
+        out.putLong(epoch.term()).putLong(epoch.version()).putShort((short) shards.length);
+        for (int shard : shards) {
+            out.putShort((short) shard);
+        }
         return out.array();
     }
 
@@ -91,6 +125,15 @@ class Protocol {
         return out.array();
     }
 
+    /**
+     * RENEWED, STALE or RELEASED, echoing the request they answer.
+     */
+    static byte[] echo(Kind kind, long session, long sequence) {
+        ByteBuffer out = ByteBuffer.allocate(18);
+        out.put(VERSION).put(kind.code()).putLong(session).putLong(sequence);
+        return out.array();
+    }
+
     static byte[] bare(Kind kind) {
         return new byte[] {VERSION, kind.code()};
     }
@@ -100,14 +143,45 @@ class Protocol {
         try {
             Kind kind = Kind.of(in.get());
             int sender = in.getShort() & 0xFFFF;
-            long nonce = 0;
-            if (kind == Kind.HELLO) {
-                nonce = in.getLong();
-            } else if (kind != Kind.FETCH) {
-                throw new IllegalArgumentException(kind + " is not a request");
+            Request request;
+            switch (kind) {
+                case FETCH:
+                case HELD:
+                    request = new Request(kind, sender, 0, 0, 0, null, new int[0]);
+                    break;
+                case HELLO:
+                    request = new Request(kind, sender, in.getLong(), 0, 0, null, new int[0]);
+                    break;
+                case RENEW: {
+                    long session = in.getLong();
+                    long sequence = in.getLong();
+                    boolean hasEpoch = in.get() != 0;
+                    long term = in.getLong();
+                    long version = in.getLong();
+                    request = new Request(kind, sender, 0, session, sequence,
+                            hasEpoch ? Epoch.of(term, version) : null, new int[0]);
+                    break;
+                }
+                case RELEASE: {
+                    long session = in.getLong();
+                    long sequence = in.getLong();
+                    Epoch epoch = Epoch.of(in.getLong(), in.getLong());
+                    int count = in.getShort() & 0xFFFF;
+                    if (count > ShardCount.MAX || count * 2 > in.remaining()) {
+                        throw new IllegalArgumentException("release claims " + count + " shards");
+                    }
+                    int[] shards = new int[count];
+                    for (int i = 0; i < count; i++) {
+                        shards[i] = in.getShort() & 0xFFFF;
+                    }
+                    request = new Request(kind, sender, 0, session, sequence, epoch, shards);
+                    break;
+                }
+                default:
+                    throw new IllegalArgumentException(kind + " is not a request");
             }
             requireEnd(in);
-            return new Request(kind, sender, nonce);
+            return request;
         } catch (BufferUnderflowException truncated) {
             throw new IllegalArgumentException("request truncated", truncated);
         }
@@ -117,30 +191,35 @@ class Protocol {
         ByteBuffer in = open(bytes);
         try {
             Kind kind = Kind.of(in.get());
+            Answer answer;
             switch (kind) {
                 case ASSIGNMENT:
-                    return new Answer(kind, 0, 0, Arrays.copyOfRange(bytes, 2, bytes.length));
-                case SESSION: {
-                    long nonce = in.getLong();
-                    long session = in.getLong();
-                    requireEnd(in);
-                    return new Answer(kind, nonce, session, new byte[0]);
-                }
+                    return new Answer(kind, 0, 0, 0, Arrays.copyOfRange(bytes, 2, bytes.length));
+                case SESSION:
+                    answer = new Answer(kind, in.getLong(), in.getLong(), 0, new byte[0]);
+                    break;
+                case RENEWED:
+                case STALE:
+                case RELEASED:
+                    answer = new Answer(kind, 0, in.getLong(), in.getLong(), new byte[0]);
+                    break;
                 case NONE_YET:
                 case NOT_LEADER:
                 case REFUSED:
-                    requireEnd(in);
-                    return new Answer(kind, 0, 0, new byte[0]);
+                    answer = new Answer(kind, 0, 0, 0, new byte[0]);
+                    break;
                 default:
                     throw new IllegalArgumentException(kind + " is not an answer");
             }
+            requireEnd(in);
+            return answer;
         } catch (BufferUnderflowException truncated) {
             throw new IllegalArgumentException("answer truncated", truncated);
         }
     }
 
-    private static ByteBuffer request(Kind kind, int sender) {
-        ByteBuffer out = ByteBuffer.allocate(kind == Kind.HELLO ? 12 : 4);
+    private static ByteBuffer header(int size, Kind kind, int sender) {
+        ByteBuffer out = ByteBuffer.allocate(size);
         out.put(VERSION).put(kind.code()).putShort((short) sender);
         return out;
     }

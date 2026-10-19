@@ -41,23 +41,52 @@ final class SimCluster {
     private final ShardCount shardCount;
     private final Duration silenceGrace;
     private final SimInvariants invariants;
+    private final Handover handover;
+    private final java.util.Map<Integer, SimLoop> loops = new TreeMap<>();
     private final Map<Integer, Shardos> running = new TreeMap<>();
     private final Map<Integer, Integer> incarnations = new TreeMap<>();
     private final List<String> trace = new ArrayList<>();
+    private int tracedShard = -1;
+    private String lastTraced = "";
 
-    SimCluster(long seed, int size, ShardCount shardCount, Duration silenceGrace, boolean exclusiveOwnership) {
+    SimCluster(long seed, int size, ShardCount shardCount, Duration silenceGrace, Handover handover) {
         this.time = new SimTime(seed);
         this.ids = IntStream.rangeClosed(1, size).boxed().collect(Collectors.toList());
         this.network = new SimNetwork(time);
         this.election = new SimElection(time, ids);
         this.shardCount = shardCount;
         this.silenceGrace = silenceGrace;
-        this.invariants = new SimInvariants(exclusiveOwnership);
-        time.afterEach(() -> invariants.check(views()));
+        this.handover = handover;
+        this.invariants = new SimInvariants(handover == Handover.ACKNOWLEDGED);
+        time.afterEach(() -> {
+            traceShardChange();
+            invariants.check(views());
+        });
     }
 
     static SimCluster of(long seed, int size) {
-        return new SimCluster(seed, size, ShardCount.of(64), Duration.ofSeconds(30), false);
+        return new SimCluster(seed, size, ShardCount.of(64), Duration.ofSeconds(30), Handover.FENCED);
+    }
+
+    static SimCluster acknowledged(long seed, int size) {
+        return new SimCluster(seed, size, ShardCount.of(64), Duration.ofSeconds(30), Handover.ACKNOWLEDGED);
+    }
+
+    /**
+     * A stop-the-world pause: the node runs nothing and answers nothing, while the election hears nothing from it.
+     */
+    void pause(int id) {
+        note("pause " + id);
+        loops.get(id).freeze();
+        network.deafen(id, true);
+        election.silence(id);
+    }
+
+    void resume(int id) {
+        note("resume " + id);
+        network.deafen(id, false);
+        loops.get(id).thaw();
+        election.unsilence(id);
     }
 
     SimCluster start() {
@@ -66,6 +95,7 @@ final class SimCluster {
     }
 
     void crash(int id) {
+        note("crash " + id);
         Shardos node = running.remove(id);
         if (node != null) {
             node.close();
@@ -74,6 +104,7 @@ final class SimCluster {
     }
 
     void stop(int id) {
+        note("stop " + id);
         Shardos node = running.remove(id);
         if (node != null) {
             node.close();
@@ -82,6 +113,7 @@ final class SimCluster {
     }
 
     void restart(int id) {
+        note("restart " + id);
         if (!running.containsKey(id)) {
             launch(id);
         }
@@ -125,6 +157,11 @@ final class SimCluster {
                 return false;
             }
         }
+        for (Map.Entry<Integer, Shardos> node : running.entrySet()) {
+            if (!java.util.Arrays.equals(node.getValue().ownedShards(), first.get().ownedBy(node.getKey()))) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -135,19 +172,58 @@ final class SimCluster {
                 .transport(network.transportFor(id))
                 .shardCount(shardCount)
                 .silenceGrace(silenceGrace)
+                .handover(handover)
+                .leaseDuration(Duration.ofSeconds(10))
                 .secret(SECRET)
                 .listener((acquired, released, epoch) -> trace.add(time.now() + " node " + id + "#" + incarnation
                         + " " + epoch.term() + "/" + epoch.version() + " +" + acquired.length + " -" + released.length))
-                .loop(new SimLoop(time))
+                .loop(loop(id))
                 .random(new Random(time.random().nextLong()))
                 .build();
         running.put(id, node);
         node.start();
     }
 
+    /**
+     * Prints every change in any node's view of one shard, and every disturbance: for following one failing seed.
+     */
+    void traceShard(int shard) {
+        this.tracedShard = shard;
+    }
+
+    void note(String what) {
+        if (tracedShard >= 0) {
+            System.out.println("TRACE " + time.now() + " " + what);
+        }
+    }
+
+    private void traceShardChange() {
+        if (tracedShard < 0) {
+            return;
+        }
+        StringBuilder state = new StringBuilder();
+        running.forEach((id, node) -> state.append(" n").append(id).append("=")
+                .append(node.assignment().map(held -> held.epoch().term() + "/" + held.epoch().version()
+                        + " owner " + held.owner(tracedShard).orElse(-1)
+                        + " releasing " + held.releasing(tracedShard).orElse(-1)).orElse("-"))
+                .append(java.util.Arrays.binarySearch(node.ownedShards(), tracedShard) >= 0 ? " ACTS" : ""));
+        String now = state.toString();
+        if (!now.equals(lastTraced)) {
+            lastTraced = now;
+            note("leader " + election.leader() + " term " + election.term() + now);
+        }
+    }
+
+    private SimLoop loop(int id) {
+        SimLoop loop = new SimLoop(time);
+        loops.put(id, loop);
+        return loop;
+    }
+
     private List<SimInvariants.View> views() {
         List<SimInvariants.View> views = new ArrayList<>();
-        running.forEach((id, node) -> views.add(new SimInvariants.View(id, incarnations.get(id), node.assignment())));
+        running.forEach((id, node) -> views.add(new SimInvariants.View(id, incarnations.get(id), node.assignment(),
+                node.ownedShards())));
         return views;
     }
 }

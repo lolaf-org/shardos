@@ -33,6 +33,7 @@ final class SimNetwork {
     private final SimTime time;
     private final Map<Integer, RequestHandler> listening = new HashMap<>();
     private final Set<String> severed = new HashSet<>();
+    private final Set<Integer> deaf = new HashSet<>();
     private double loss;
     private long maxDelayMillis = 20;
 
@@ -57,6 +58,17 @@ final class SimNetwork {
         severed.clear();
     }
 
+    /**
+     * A paused node answers nothing until it wakes.
+     */
+    void deafen(int id, boolean deafened) {
+        if (deafened) {
+            deaf.add(id);
+        } else {
+            deaf.remove(id);
+        }
+    }
+
     Transport transportFor(int id) {
         return new Transport() {
             @Override
@@ -73,7 +85,7 @@ final class SimNetwork {
                 }
                 time.at(delay(), () -> {
                     RequestHandler handler = listening.get(to.id());
-                    if (handler == null) {
+                    if (handler == null || deaf.contains(to.id())) {
                         timeOut(answer);
                         return;
                     }

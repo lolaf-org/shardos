@@ -67,11 +67,11 @@ class SimInvariantsTest {
         assertThatCode(() -> new SimInvariants(false).check(overlap))
                 .as("fenced: the slower node overlaps until it applies").doesNotThrowAnyException();
         assertThatThrownBy(() -> new SimInvariants(true).check(overlap))
-                .hasMessageContaining("is owned by node 1 and node 2 at once");
+                .hasMessageContaining("is acted on by node 1 and node 2 at once");
     }
 
     private static SimInvariants.View view(int id, int incarnation, Assignment held) {
-        return new SimInvariants.View(id, incarnation, Optional.of(held));
+        return new SimInvariants.View(id, incarnation, Optional.of(held), held.ownedBy(id));
     }
 
     private static Assignment assignment(Epoch epoch, int... owners) {

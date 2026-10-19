@@ -95,8 +95,8 @@ length; availability does.
 Starting points: 2 to 3s on a LAN with small heaps or a pauseless collector (ZGC, Shenandoah); three times your worst
 measured pause otherwise, which is why the default is a conservative 10s.
 
-The drift margin, 1% by default, covers the two clocks running at slightly different rates; it is not a correction for
-clocks that disagree on the time, which shardos never compares.
+The drift margin, `leaseDrift(...)`, 1% by default, covers the two clocks running at slightly different rates; it is
+not a correction for clocks that disagree on the time, which shardos never compares.
 
 ### What a lease cannot do
 
@@ -106,7 +106,7 @@ scheme closes that gap, because the check and the effect are not one atomic step
 epoch does, which is `FENCED`.
 
 So `ACKNOWLEDGED` is fully safe for clean handovers, and safe for crashes and pauses unless an owner freezes mid-action
-for longer than its remaining lease. `lease().remaining()` lets you avoid starting a long action close to expiry.
+for longer than its remaining lease. `leaseRemaining()` lets you avoid starting a long action close to expiry.
 
 ### Assumptions
 
