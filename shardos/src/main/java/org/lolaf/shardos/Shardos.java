@@ -106,6 +106,26 @@ public final class Shardos implements AutoCloseable {
         return assignment().map(Assignment::epoch);
     }
 
+    /**
+     * Who owns a shard and the epoch that says so, read together. Before the first assignment, empty.
+     */
+    public Optional<Ownership> ownership(int shard) {
+        Assignment assignment = current;
+        if (assignment == null) {
+            return Optional.empty();
+        }
+        int owner = assignment.owner(shard).orElse(-1);
+        return Optional.of(new Ownership(shard, owner, owner == self, assignment.epoch()));
+    }
+
+    public Optional<Ownership> ownership(String key) {
+        return ownership(shardCount.shardOf(key));
+    }
+
+    /**
+     * Whether this node owns a shard right now. For anything with a side effect, read {@link #ownership(int)}
+     * instead, which carries the epoch to fence it with.
+     */
     public boolean owns(int shard) {
         Assignment assignment = current;
         return assignment != null && assignment.owner(shard).orElse(-1) == self;
@@ -350,10 +370,19 @@ public final class Shardos implements AutoCloseable {
         private ShardsListener listener = (acquired, released, epoch) -> {
         };
         private Duration silenceGrace = Duration.ofSeconds(30);
+        private Handover handover = Handover.FENCED;
         private Loop loop;
         private Random random;
 
         private Builder() {
+        }
+
+        /**
+         * How shards move between nodes; {@link Handover#FENCED} by default. Every node of a cluster must use the same.
+         */
+        public Builder handover(Handover handover) {
+            this.handover = Objects.requireNonNull(handover, "handover");
+            return this;
         }
 
         /**
