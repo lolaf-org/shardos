@@ -101,6 +101,19 @@ public final class Assignment {
         return Arrays.stream(shardIds()).filter(shard -> owners[shard] == node).toArray();
     }
 
+    /**
+     * The same shards under another epoch: a placement is computed before the election says which epoch publishes it.
+     */
+    Assignment withEpoch(Epoch next) {
+        Builder builder = new Builder(next, shardCount);
+        System.arraycopy(owners, 0, builder.owners, 0, owners.length);
+        System.arraycopy(releasing, 0, builder.releasing, 0, releasing.length);
+        for (int shard = 0; shard < standbys.length; shard++) {
+            builder.standbys[shard] = standbys[shard].clone();
+        }
+        return new Assignment(builder);
+    }
+
     @Override
     public String toString() {
         return "Assignment(" + epoch + ", " + shardCount.value() + " shards)";

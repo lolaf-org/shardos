@@ -17,8 +17,6 @@
 
     <properties>
         <automatic.module.name>org.lolaf.shardos.primos</automatic.module.name>
-        <!-- Until step 3 of the plan gives this module its first public class: javadoc refuses a module with none. -->
-        <maven.javadoc.skip>true</maven.javadoc.skip>
     </properties>
 
     <dependencies>
