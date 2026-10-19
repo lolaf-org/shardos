@@ -140,6 +140,20 @@ class ShardosOverPrimosTest {
     }
 
     /**
+     * Zones split the shards by zone weight: two nodes in "a", one in "b". Doubling the lone node's weight gives its
+     * zone half, which only a declaration that crossed the wire can do.
+     */
+    @Test
+    void a_declaration_made_at_runtime_reaches_the_leader_over_the_wire() {
+        members.get(3).shardos.declare(2, zone(3));
+
+        await().atMost(LEASE.multipliedBy(2)).until(() -> everyShardActedOnOnce(members.keySet())
+                && members.get(3).shardos.ownedShards().length == SHARDS / 2);
+        assertThat(members.get(1).shardos.assignment().get().members()).extracting(member -> member.zone())
+                .containsExactly("a", "a", "b");
+    }
+
+    /**
      * The one test in which shards move between two running nodes, through releases the overlap monitor watches.
      */
     @Test
@@ -190,6 +204,7 @@ class ShardosOverPrimosTest {
                 .handover(Handover.ACKNOWLEDGED)
                 .leaseDuration(LEASE)
                 .silenceGrace(GRACE)
+                .declare(1, zone(id))
                 .secret(SECRET)
                 .build();
         shardos.start();
@@ -237,6 +252,10 @@ class ShardosOverPrimosTest {
         List<Integer> others = new ArrayList<>(members.keySet());
         others.remove(Integer.valueOf(id));
         return others;
+    }
+
+    private static String zone(int id) {
+        return id == 3 ? "b" : "a";
     }
 
     private static void sleep(long millis) {

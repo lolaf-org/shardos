@@ -33,12 +33,19 @@ class ProtocolTest {
         assertThat(hello.sender()).isEqualTo(65_534);
         assertThat(hello.nonce()).isEqualTo(-1);
 
-        Protocol.Request renew = Protocol.readRequest(Protocol.renew(3, 11, 12, Epoch.of(5, 6)));
+        Protocol.Request renew = Protocol.readRequest(Protocol.renew(3, 11, 12, Epoch.of(5, 6), Member.of(3, 7, "eu-west")));
         assertThat(renew.kind()).isEqualTo(Protocol.Kind.RENEW);
         assertThat(renew.session()).isEqualTo(11);
         assertThat(renew.sequence()).isEqualTo(12);
         assertThat(renew.epoch()).isEqualTo(Epoch.of(5, 6));
-        assertThat(Protocol.readRequest(Protocol.renew(3, 11, 13, null)).epoch()).as("nothing held yet").isNull();
+        assertThat(renew.declared()).isEqualTo(Member.of(3, 7, "eu-west"));
+
+        Protocol.Request announce = Protocol.readRequest(Protocol.announce(3, 11, 14, Member.of(3, 65_535, "zone-é")));
+        assertThat(announce.kind()).isEqualTo(Protocol.Kind.ANNOUNCE);
+        assertThat(announce.session()).isEqualTo(11);
+        assertThat(announce.sequence()).isEqualTo(14);
+        assertThat(announce.declared()).as("the sender's own, in UTF-8").isEqualTo(Member.of(3, 65_535, "zone-é"));
+        assertThat(Protocol.readRequest(Protocol.renew(3, 11, 13, null, Member.of(3))).epoch()).as("nothing held yet").isNull();
 
         Protocol.Request release = Protocol.readRequest(Protocol.release(4, 21, 22, Epoch.of(5, 7), new int[] {0, 65_535}));
         assertThat(release.epoch()).isEqualTo(Epoch.of(5, 7));
@@ -58,7 +65,7 @@ class ProtocolTest {
             assertThat(lease.sequence()).isEqualTo(32);
             assertThat(lease.confirmedAgoNanos()).isEqualTo(33);
         }
-        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.STALE, Protocol.Kind.RELEASED}) {
+        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.STALE, Protocol.Kind.RELEASED, Protocol.Kind.ANNOUNCED}) {
             Protocol.Answer echo = Protocol.readAnswer(Protocol.echo(kind, 31, 32));
             assertThat(echo.kind()).isEqualTo(kind);
             assertThat(echo.session()).isEqualTo(31);

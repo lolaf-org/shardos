@@ -209,6 +209,13 @@ class AcknowledgedSimulationTest {
         }
     }
 
+    @Test
+    void the_same_chaos_with_weights_zones_and_redeclarations_never_overlaps() {
+        for (long seed = 1; seed <= 100; seed++) {
+            assertThat(chaosCluster(seed, -1, true).converged()).as("seed %s", seed).isTrue();
+        }
+    }
+
     /**
      * Each of these once left a node skipping the version that gave a shard back to it and released it again: the
      * leader had forgotten the first confirmation, and the node never sent another.
@@ -225,12 +232,22 @@ class AcknowledgedSimulationTest {
      * prints its history, for following a failing seed.
      */
     static boolean chaos(long seed, int tracedShard) {
-        return chaosCluster(seed, tracedShard).converged();
+        return chaosCluster(seed, tracedShard, false).converged();
     }
 
-    static SimCluster chaosCluster(long seed, int tracedShard) {
+    /**
+     * Weighted, the nodes declare mixed weights and zones, one of them draining, and redeclare at random between
+     * disturbances; unweighted runs draw nothing extra from the seed, so a seed means the same run as before.
+     */
+    static SimCluster chaosCluster(long seed, int tracedShard, boolean weighted) {
         SimCluster cluster = SimCluster.acknowledged(seed, 5);
         cluster.traceShard(tracedShard);
+        if (weighted) {
+            int[] weights = {1, 2, 1, 3, 0};
+            for (int id = 1; id <= 5; id++) {
+                cluster.declare(id, weights[id - 1], "zone-" + (id % 3));
+            }
+        }
         cluster.start();
         cluster.network.loss(0.05);
         cluster.election.elect(1);
@@ -238,6 +255,9 @@ class AcknowledgedSimulationTest {
         List<Integer> paused = new ArrayList<>();
         for (int step = 0; step < 30; step++) {
             disturb(cluster, random, paused);
+            if (weighted && random.nextInt(4) == 0) {
+                cluster.declare(1 + random.nextInt(5), random.nextInt(4), "zone-" + random.nextInt(3));
+            }
             cluster.time.run(SECOND + random.nextInt(5_000));
         }
         paused.forEach(cluster::resume);

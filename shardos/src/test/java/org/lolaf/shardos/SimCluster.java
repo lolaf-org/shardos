@@ -46,6 +46,8 @@ final class SimCluster {
     private final Map<Integer, Shardos> running = new TreeMap<>();
     private final Map<Integer, Integer> incarnations = new TreeMap<>();
     private final List<String> trace = new ArrayList<>();
+    private final Map<Integer, Member> declared = new TreeMap<>();
+    private Placement placement = Placement.spread();
     private int tracedShard = -1;
     private String lastTraced = "";
 
@@ -139,6 +141,27 @@ final class SimCluster {
      * Every running node holds the same assignment, it is the latest the election published, and every shard is owned
      * by a running node.
      */
+    /**
+     * A node's weight and zone: from its next start, and at once if it is running.
+     */
+    SimCluster declare(int id, int weight, String zone) {
+        declared.put(id, Member.of(id, weight, zone));
+        Shardos node = running.get(id);
+        if (node != null) {
+            node.declare(weight, zone);
+        }
+        return this;
+    }
+
+    Member declared(int id) {
+        return declared.getOrDefault(id, Member.of(id));
+    }
+
+    SimCluster placement(Placement placement) {
+        this.placement = placement;
+        return this;
+    }
+
     boolean converged() {
         if (running.isEmpty() || election.leader() < 0) {
             return false;
@@ -173,6 +196,8 @@ final class SimCluster {
                 .shardCount(shardCount)
                 .silenceGrace(silenceGrace)
                 .handover(handover)
+                .placement(placement)
+                .declare(declared(id).weight(), declared(id).zone())
                 .leaseDuration(Duration.ofSeconds(10))
                 .secret(SECRET)
                 .listener((acquired, released, epoch) -> trace.add(time.now() + " node " + id + "#" + incarnation

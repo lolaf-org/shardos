@@ -17,6 +17,10 @@ package org.lolaf.shardos;
 
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 import lombok.experimental.UtilityClass;
 
@@ -32,7 +36,9 @@ import lombok.experimental.UtilityClass;
  *     10     8  term
  *     18     8  version
  *     26     4  shard count
- *     30     -  per shard: owner u16, releasing u16, standby count u8, then a u16 per standby
+ *     30     2  member count
+ *     32     -  per member: id u16, weight u16, zone length u8, then the zone in UTF-8
+ *      -     -  per shard: owner u16, releasing u16, standby count u8, then a u16 per standby
  * </pre>
  *
  * <p>Big-endian, node ids as u16 with {@code 0xFFFF} meaning nobody. A decoded assignment goes through the same
@@ -48,7 +54,13 @@ class AssignmentCodec {
 
     static byte[] encode(Assignment assignment) {
         int shards = assignment.shardCount().value();
-        int size = HEADER_BYTES;
+        List<byte[]> zones = new ArrayList<>();
+        int size = HEADER_BYTES + 2;
+        for (Member member : assignment.members()) {
+            byte[] zone = member.zone().getBytes(StandardCharsets.UTF_8);
+            zones.add(zone);
+            size += 5 + zone.length;
+        }
         for (int shard = 0; shard < shards; shard++) {
             size += 5 + 2 * assignment.standbys(shard).length;
         }
@@ -60,6 +72,12 @@ class AssignmentCodec {
         out.putLong(assignment.epoch().term());
         out.putLong(assignment.epoch().version());
         out.putInt(shards);
+        out.putShort((short) assignment.members().size());
+        for (int i = 0; i < zones.size(); i++) {
+            Member member = assignment.members().get(i);
+            out.putShort((short) member.id()).putShort((short) member.weight()).put((byte) zones.get(i).length)
+                    .put(zones.get(i));
+        }
         for (int shard = 0; shard < shards; shard++) {
             out.putShort(node(assignment.owner(shard).orElse(Assignment.NOBODY)));
             out.putShort(node(assignment.releasing(shard).orElse(Assignment.NOBODY)));
@@ -93,7 +111,8 @@ class AssignmentCodec {
             Epoch epoch = Epoch.of(in.getLong(), in.getLong());
             ShardCount count = ShardCount.of(in.getInt());
             Assignment.Builder builder = Assignment.builder(epoch, count)
-                    .handover(Handover.values()[handoverCode - 1], leaseMillis);
+                    .handover(Handover.values()[handoverCode - 1], leaseMillis)
+                    .members(readMembers(in));
             for (int shard = 0; shard < count.value(); shard++) {
                 int owner = in.getShort() & 0xFFFF;
                 int releasing = in.getShort() & 0xFFFF;
@@ -119,6 +138,30 @@ class AssignmentCodec {
             return builder.build();
         } catch (BufferUnderflowException truncated) {
             throw new IllegalArgumentException("assignment truncated at byte " + in.position(), truncated);
+        }
+    }
+
+    private static List<Member> readMembers(ByteBuffer in) {
+        int count = in.getShort() & 0xFFFF;
+        if (count > Assignment.MAX_NODE_ID + 1 || count * 6 > in.remaining()) {
+            throw new IllegalArgumentException("assignment claims " + count + " members");
+        }
+        List<Member> members = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int id = in.getShort() & 0xFFFF;
+            int weight = in.getShort() & 0xFFFF;
+            byte[] zone = new byte[in.get() & 0xFF];
+            in.get(zone);
+            members.add(Member.of(id, weight, utf8(zone)));
+        }
+        return members;
+    }
+
+    private static String utf8(byte[] bytes) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException malformed) {
+            throw new IllegalArgumentException("a zone is not valid UTF-8", malformed);
         }
     }
 

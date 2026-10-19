@@ -15,6 +15,7 @@
  */
 package org.lolaf.shardos;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 import lombok.Value;
@@ -33,6 +34,16 @@ public class Member {
      */
     public static final String DEFAULT_ZONE = "default";
 
+    /**
+     * The largest weight, so it fits the assignment's 16-bit field.
+     */
+    public static final int MAX_WEIGHT = 65_535;
+
+    /**
+     * The longest zone in UTF-8 bytes, so it fits the assignment's one-byte length.
+     */
+    public static final int MAX_ZONE_BYTES = 255;
+
     int id;
     int weight;
     String zone;
@@ -41,12 +52,18 @@ public class Member {
         if (id < 0 || id > Assignment.MAX_NODE_ID) {
             throw new IllegalArgumentException("member id must be 0 to " + Assignment.MAX_NODE_ID + ", but was " + id);
         }
-        if (weight < 0) {
-            throw new IllegalArgumentException("weight must not be negative, but member " + id + " has " + weight);
+        if (weight < 0 || weight > MAX_WEIGHT) {
+            throw new IllegalArgumentException("weight must be 0 to " + MAX_WEIGHT + ", but member " + id + " has "
+                    + weight);
+        }
+        int zoneBytes = Objects.requireNonNull(zone, "zone").getBytes(StandardCharsets.UTF_8).length;
+        if (zoneBytes < 1 || zoneBytes > MAX_ZONE_BYTES) {
+            throw new IllegalArgumentException("zone must be 1 to " + MAX_ZONE_BYTES + " bytes of UTF-8, but member " + id
+                    + " has " + zoneBytes);
         }
         this.id = id;
         this.weight = weight;
-        this.zone = Objects.requireNonNull(zone, "zone");
+        this.zone = zone;
     }
 
     public static Member of(int id, int weight, String zone) {

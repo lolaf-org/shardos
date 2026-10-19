@@ -17,6 +17,8 @@ package org.lolaf.shardos;
 
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import lombok.Value;
@@ -29,13 +31,15 @@ import lombok.experimental.UtilityClass;
  * request  version u8, kind u8, sender u16, then:
  *            FETCH, HELD   nothing
  *            HELLO         nonce u64
- *            RENEW         session u64, sequence u64, held u8 (0 none, 1 an epoch), term u64, version u64
+ *            RENEW         session u64, sequence u64, held u8 (0 none, 1 an epoch), term u64, version u64, declared
  *            RELEASE       session u64, sequence u64, term u64, version u64, count u16, then a u16 per shard
+ *            ANNOUNCE      session u64, sequence u64, declared
+ *          declared is the sender's weight u16, zone length u8, then the zone in UTF-8
  * answer   version u8, kind u8, then:
  *            ASSIGNMENT    the assignment's bytes
  *            SESSION       nonce u64, session u64
  *            RENEWED, PENDING   session u64, sequence u64, confirmed ago u64 (nanoseconds)
- *            STALE, RELEASED    session u64, sequence u64
+ *            STALE, RELEASED, ANNOUNCED   session u64, sequence u64
  *            NONE_YET, NOT_LEADER, REFUSED   nothing
  * </pre>
  *
@@ -56,7 +60,7 @@ class Protocol {
          * A leader still catching up: an unbroken lease continues over the shards it already covered, a lapsed one is
          * not revived.
          */
-        PENDING;
+        PENDING, ANNOUNCE, ANNOUNCED;
 
         static Kind of(byte code) {
             Kind[] kinds = values();
@@ -83,6 +87,10 @@ class Protocol {
          */
         Epoch epoch;
         int[] shards;
+        /**
+         * The sender's own weight and zone (RENEW, ANNOUNCE), null otherwise.
+         */
+        Member declared;
     }
 
     @Value
@@ -107,10 +115,19 @@ class Protocol {
         return header(12, Kind.HELLO, sender).putLong(nonce).array();
     }
 
-    static byte[] renew(int sender, long session, long sequence, Epoch held) {
-        ByteBuffer out = header(37, Kind.RENEW, sender).putLong(session).putLong(sequence);
+    static byte[] renew(int sender, long session, long sequence, Epoch held, Member declared) {
+        byte[] zone = declared.zone().getBytes(StandardCharsets.UTF_8);
+        ByteBuffer out = header(40 + zone.length, Kind.RENEW, sender).putLong(session).putLong(sequence);
         out.put((byte) (held == null ? 0 : 1));
         out.putLong(held == null ? 0 : held.term()).putLong(held == null ? 0 : held.version());
+        putDeclared(out, declared.weight(), zone);
+        return out.array();
+    }
+
+    static byte[] announce(int sender, long session, long sequence, Member declared) {
+        byte[] zone = declared.zone().getBytes(StandardCharsets.UTF_8);
+        ByteBuffer out = header(23 + zone.length, Kind.ANNOUNCE, sender).putLong(session).putLong(sequence);
+        putDeclared(out, declared.weight(), zone);
         return out.array();
     }
 
@@ -145,7 +162,7 @@ class Protocol {
     }
 
     /**
-     * STALE or RELEASED, echoing the request they answer.
+     * STALE, RELEASED or ANNOUNCED, echoing the request they answer.
      */
     static byte[] echo(Kind kind, long session, long sequence) {
         ByteBuffer out = ByteBuffer.allocate(18);
@@ -166,10 +183,10 @@ class Protocol {
             switch (kind) {
                 case FETCH:
                 case HELD:
-                    request = new Request(kind, sender, 0, 0, 0, null, new int[0]);
+                    request = new Request(kind, sender, 0, 0, 0, null, new int[0], null);
                     break;
                 case HELLO:
-                    request = new Request(kind, sender, in.getLong(), 0, 0, null, new int[0]);
+                    request = new Request(kind, sender, in.getLong(), 0, 0, null, new int[0], null);
                     break;
                 case RENEW: {
                     long session = in.getLong();
@@ -178,7 +195,14 @@ class Protocol {
                     long term = in.getLong();
                     long version = in.getLong();
                     request = new Request(kind, sender, 0, session, sequence,
-                            hasEpoch ? Epoch.of(term, version) : null, new int[0]);
+                            hasEpoch ? Epoch.of(term, version) : null, new int[0], readDeclared(in, sender));
+                    break;
+                }
+                case ANNOUNCE: {
+                    long session = in.getLong();
+                    long sequence = in.getLong();
+                    request = new Request(kind, sender, 0, session, sequence, null, new int[0],
+                            readDeclared(in, sender));
                     break;
                 }
                 case RELEASE: {
@@ -193,7 +217,7 @@ class Protocol {
                     for (int i = 0; i < count; i++) {
                         shards[i] = in.getShort() & 0xFFFF;
                     }
-                    request = new Request(kind, sender, 0, session, sequence, epoch, shards);
+                    request = new Request(kind, sender, 0, session, sequence, epoch, shards, null);
                     break;
                 }
                 default:
@@ -223,6 +247,7 @@ class Protocol {
                     break;
                 case STALE:
                 case RELEASED:
+                case ANNOUNCED:
                     answer = new Answer(kind, 0, in.getLong(), in.getLong(), 0, new byte[0]);
                     break;
                 case NONE_YET:
@@ -237,6 +262,21 @@ class Protocol {
             return answer;
         } catch (BufferUnderflowException truncated) {
             throw new IllegalArgumentException("answer truncated", truncated);
+        }
+    }
+
+    private static void putDeclared(ByteBuffer out, int weight, byte[] zone) {
+        out.putShort((short) weight).put((byte) zone.length).put(zone);
+    }
+
+    private static Member readDeclared(ByteBuffer in, int sender) {
+        int weight = in.getShort() & 0xFFFF;
+        byte[] zone = new byte[in.get() & 0xFF];
+        in.get(zone);
+        try {
+            return Member.of(sender, weight, StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(zone)).toString());
+        } catch (CharacterCodingException malformed) {
+            throw new IllegalArgumentException("a zone is not valid UTF-8", malformed);
         }
     }
 

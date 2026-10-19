@@ -19,20 +19,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
 class AssignmentCodecTest {
 
-    // Two shards: 0 owned by node 1 with node 2 standing by, 1 being released by node 3. Pinned because these are the
-    // bytes nodes of different versions exchange.
+    // Two members, node 1 of weight 2 in zone "a" and node 3 draining in zone "b"; two shards: 0 owned by node 1 with
+    // node 2 standing by, 1 being released by node 3. Pinned because these are the bytes nodes of different versions
+    // exchange.
     private static final String GOLDEN = "53485244" + "01" + "01" + "00000000"
             + "0000000000000007" + "0000000000000002" + "00000002"
+            + "0002" + "0001" + "0002" + "01" + "61" + "0003" + "0000" + "01" + "62"
             + "0001" + "ffff" + "01" + "0002"
             + "ffff" + "0003" + "00";
 
     private static Assignment golden() {
         return Assignment.builder(Epoch.of(7, 2), ShardCount.of(2))
+                .members(List.of(Member.of(3, 0, "b"), Member.of(1, 2, "a")))
                 .owner(0, 1).standbys(0, 2)
                 .releasing(1, 3)
                 .build();
@@ -46,6 +50,11 @@ class AssignmentCodecTest {
     @Test
     void decoding_gives_back_an_equal_assignment() {
         assertThat(AssignmentCodec.decode(bytes(GOLDEN))).isEqualTo(golden());
+    }
+
+    @Test
+    void members_are_listed_by_id_whatever_order_they_were_given_in() {
+        assertThat(golden().members()).containsExactly(Member.of(1, 2, "a"), Member.of(3, 0, "b"));
     }
 
     @Test
@@ -82,8 +91,11 @@ class AssignmentCodecTest {
         assertRefused(Arrays.copyOf(good, good.length + 1), "after the last shard");
         assertRefused(replace(good, 26, "00000000"), "shard count");
         assertRefused(replace(good, 26, "00ffffff"), "shard count");
-        assertRefused(replace(good, 34, "10"), "claims");
-        assertRefused(replace(good, 37, "0001"), "granted only once released");
+        assertRefused(replace(good, 30, "ffff"), "claims 65535 members");
+        assertRefused(replace(good, 37, "ff"), "not valid UTF-8");
+        assertRefused(replace(good, 38, "0001"), "member 1 is listed twice");
+        assertRefused(replace(good, 48, "10"), "claims");
+        assertRefused(replace(good, 51, "0001"), "granted only once released");
         assertRefused(replace(good, 5, "07"), "handover 7 is not known");
     }
 

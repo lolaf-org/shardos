@@ -16,7 +16,11 @@
 package org.lolaf.shardos;
 
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
+import java.util.TreeMap;
 
 import lombok.AccessLevel;
 import lombok.EqualsAndHashCode;
@@ -57,6 +61,11 @@ public final class Assignment {
      * Zero for {@link Handover#FENCED}, which has no leases.
      */
     private final long leaseMillis;
+    /**
+     * Every member's weight and zone as the leader placed with them, by ascending id: a new leader starts from these
+     * rather than reshuffling while it waits to hear each node.
+     */
+    private final List<Member> members;
     @Getter(AccessLevel.NONE)
     private final int[] owners;
     @Getter(AccessLevel.NONE)
@@ -69,6 +78,7 @@ public final class Assignment {
         this.shardCount = builder.shardCount;
         this.handover = builder.handover;
         this.leaseMillis = builder.leaseMillis;
+        this.members = List.copyOf(builder.members.values());
         this.owners = builder.owners.clone();
         this.releasing = builder.releasing.clone();
         this.standbys = new int[builder.standbys.length][];
@@ -113,11 +123,11 @@ public final class Assignment {
     }
 
     /**
-     * The same shards under the epoch and handover the leader publishes them with: a placement is computed before the
-     * election says which epoch publishes it.
+     * The same shards under the epoch, handover and members the leader publishes them with: a placement is computed
+     * before the election says which epoch publishes it.
      */
-    Assignment stamped(Epoch next, Handover nextHandover, long nextLeaseMillis) {
-        Builder builder = new Builder(next, shardCount).handover(nextHandover, nextLeaseMillis);
+    Assignment stamped(Epoch next, Handover nextHandover, long nextLeaseMillis, Collection<Member> placedWith) {
+        Builder builder = new Builder(next, shardCount).handover(nextHandover, nextLeaseMillis).members(placedWith);
         System.arraycopy(owners, 0, builder.owners, 0, owners.length);
         System.arraycopy(releasing, 0, builder.releasing, 0, releasing.length);
         for (int shard = 0; shard < standbys.length; shard++) {
@@ -160,6 +170,7 @@ public final class Assignment {
         private final int[][] standbys;
         private Handover handover = Handover.FENCED;
         private long leaseMillis;
+        private final Map<Integer, Member> members = new TreeMap<>();
 
         private Builder(Epoch epoch, ShardCount shardCount) {
             if (epoch == null || shardCount == null) {
@@ -187,6 +198,15 @@ public final class Assignment {
             }
             this.handover = handover;
             this.leaseMillis = leaseMillis;
+            return this;
+        }
+
+        public Builder members(Collection<Member> placedWith) {
+            for (Member member : placedWith) {
+                if (members.putIfAbsent(member.id(), member) != null) {
+                    throw new IllegalArgumentException("member " + member.id() + " is listed twice");
+                }
+            }
             return this;
         }
 

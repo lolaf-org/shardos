@@ -18,6 +18,7 @@ package org.lolaf.shardos;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -50,6 +51,8 @@ public final class Shardos implements AutoCloseable {
     private static final int HISTORY = 64;
     // How soon to look again for a lease that ran out before the last quorum confirmation: one heartbeat, roughly.
     private static final long CONFIRMATION_RETRY_MILLIS = 10;
+    // How often a fenced node retries an announcement the leader has not acknowledged.
+    private static final long ANNOUNCE_RETRY_MILLIS = 1_000;
 
     private final Coordinator coordinator;
     private final Transport transport;
@@ -77,6 +80,8 @@ public final class Shardos implements AutoCloseable {
     private volatile Assignment leaderView;
     private volatile boolean planning;
     private final Leases leases;
+    // Every member's weight and zone as this node, leading, last heard them: written on the transport's threads.
+    private final Map<Integer, Member> attributes = new ConcurrentHashMap<>();
 
     // The shardos thread only.
     private Epoch wanted;
@@ -94,6 +99,8 @@ public final class Shardos implements AutoCloseable {
     private long sequence;
     private boolean inFlight;
     private boolean renewDue;
+    private boolean announceDue;
+    private Member declared;
     private boolean releaseDeferred;
     private boolean inFlightAdoption;
     // A new leadership publishes once even with nothing to move, so its term reaches every node's assignment.
@@ -122,6 +129,7 @@ public final class Shardos implements AutoCloseable {
         this.random = builder.random != null ? builder.random : new SecureRandom();
         this.sessions = new Sessions(random);
         this.leases = new Leases(leaseMillis, leaseDrift);
+        this.declared = Member.of(self, builder.weight, builder.zone);
     }
 
     public static Builder builder() {
@@ -131,9 +139,7 @@ public final class Shardos implements AutoCloseable {
     public void start() {
         transport.start(Node.self(self), this::answer);
         coordinator.listen(new Events());
-        if (handover == Handover.ACKNOWLEDGED) {
-            loop.execute(this::tick);
-        }
+        loop.execute(this::tick);
     }
 
     /**
@@ -231,6 +237,25 @@ public final class Shardos implements AutoCloseable {
         }
         long left = leaseExpiry(assignment) - loop.nowNanos();
         return left > 0 ? Optional.of(Duration.ofNanos(left)) : Optional.empty();
+    }
+
+    /**
+     * Changes this node's weight and zone, and the leader replans with them; weight 0 drains the node through the
+     * usual handover, without a restart. Callable from any thread.
+     */
+    public void declare(int weight, String zone) {
+        Member next = Member.of(self, weight, zone);
+        loop.execute(() -> {
+            declared = next;
+            if (leading) {
+                attributes.put(self, next);
+                assign("declared weight " + weight + " in zone " + zone);
+            } else {
+                announceDue = true;
+                renewDue = true;
+                pump();
+            }
+        });
     }
 
     /**
@@ -333,6 +358,12 @@ public final class Shardos implements AutoCloseable {
     private void lead(long term, OptionalInt previousLeaderLeft) {
         leading = true;
         leadingTerm = term;
+        attributes.clear();
+        Assignment inForce = current;
+        if (inForce != null) {
+            inForce.members().forEach(member -> attributes.put(member.id(), member));
+        }
+        attributes.put(self, declared);
         if (handover == Handover.FENCED) {
             planning = true;
             assign("leads term " + term);
@@ -418,7 +449,8 @@ public final class Shardos implements AutoCloseable {
         }
         List<Member> members = coordinator.members().stream()
                 .filter(node -> !gone.contains(node.id()))
-                .map(node -> Member.of(node.id()))
+                .map(node -> attributes.getOrDefault(node.id(), Member.of(node.id())))
+                .sorted(Comparator.comparingInt(Member::id))
                 .collect(Collectors.toList());
         Assignment base = handover == Handover.ACKNOWLEDGED ? leaderView : current;
         Assignment target = placement.place(Epoch.of(leadingTerm, 0), shardCount, members, Optional.ofNullable(base));
@@ -427,7 +459,7 @@ public final class Shardos implements AutoCloseable {
         if (handover == Handover.ACKNOWLEDGED && base != null) {
             next = HandoverPlan.stage(base, target, leases::isReleased, node -> node != self && confirmedSinceExpiry(node))
                     .build();
-            if (HandoverPlan.sameShards(next, base) && !firstPlan) {
+            if (HandoverPlan.sameShards(next, base) && base.members().equals(members) && !firstPlan) {
                 scheduleReplan(base, now);
                 return;
             }
@@ -448,7 +480,7 @@ public final class Shardos implements AutoCloseable {
         }
         wanted = null;
         firstPlan = false;
-        Assignment published = next.stamped(epoch.get(), handover, leaseMillis);
+        Assignment published = next.stamped(epoch.get(), handover, leaseMillis, members);
         remember(published);
         leaderView = published;
         servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(published)));
@@ -687,19 +719,22 @@ public final class Shardos implements AutoCloseable {
         continueOwnLeaseWhileCatchingUp();
         refresh();
         pump();
-        loop.schedule(this::tick, Math.max(1, leaseMillis / 3));
+        loop.schedule(this::tick, handover == Handover.ACKNOWLEDGED ? Math.max(1, leaseMillis / 3) : ANNOUNCE_RETRY_MILLIS);
     }
 
     /**
-     * Sends the follower's next request, if none is in flight: a HELLO without a session, then any release waiting,
-     * otherwise a renewal. Called on every tick and whenever there may be something to send.
+     * Sends the follower's next request, if none is in flight: a HELLO without a session; then, acknowledged, any
+     * release waiting, otherwise a renewal; fenced, an announcement once per session and per declaration. Called on
+     * every tick and whenever there may be something to send.
      */
     private void pump() {
-        if (handover != Handover.ACKNOWLEDGED || leading || leader == null || inFlight) {
+        if (leading || leader == null || inFlight) {
             return;
         }
-        boolean releasing = !toConfirm.isEmpty() && !releaseDeferred;
-        if (session != 0 && !releasing && !renewDue) {
+        boolean acknowledged = handover == Handover.ACKNOWLEDGED;
+        boolean releasing = acknowledged && !toConfirm.isEmpty() && !releaseDeferred;
+        boolean announcing = !acknowledged && announceDue;
+        if (session != 0 && !releasing && !announcing && !(acknowledged && renewDue)) {
             return;
         }
         Node to = leader;
@@ -712,12 +747,25 @@ public final class Shardos implements AutoCloseable {
                     session = answer.session();
                     sequence = 0;
                     renewDue = true;
+                    announceDue = true;
                 }
             });
             return;
         }
         long sentSession = session;
         long sentSequence = ++sequence;
+        if (announcing) {
+            Member announced = declared;
+            send(to, Protocol.announce(self, sentSession, sentSequence, announced), answer -> {
+                if (answer.kind() == Protocol.Kind.ANNOUNCED && echoes(answer, sentSession, sentSequence)
+                        && announced.equals(declared)) {
+                    announceDue = false;
+                } else {
+                    resetIfRefused(answer);
+                }
+            });
+            return;
+        }
         if (releasing) {
             int[] shards = toConfirm.stream().mapToInt(Integer::intValue).toArray();
             Epoch under = current.epoch();
@@ -740,7 +788,7 @@ public final class Shardos implements AutoCloseable {
         int[] claimed = held == null ? new int[0] : held.ownedBy(self);
         long sentAt = loop.nowNanos();
         long lease = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
-        send(to, Protocol.renew(self, sentSession, sentSequence, heldEpoch), answer -> {
+        send(to, Protocol.renew(self, sentSession, sentSequence, heldEpoch, declared), answer -> {
             if (answer.kind() == Protocol.Kind.RENEWED && echoes(answer, sentSession, sentSequence)) {
                 extend(new Grant(sentAt + lease - answer.confirmedAgoNanos(), claimed));
             } else if (answer.kind() == Protocol.Kind.PENDING && echoes(answer, sentSession, sentSequence)) {
@@ -833,6 +881,8 @@ public final class Shardos implements AutoCloseable {
                 return authenticator.sign(renewal(request));
             case RELEASE:
                 return authenticator.sign(release(request));
+            case ANNOUNCE:
+                return authenticator.sign(announcement(request));
             default:
                 return authenticator.sign(Protocol.bare(Protocol.Kind.REFUSED));
         }
@@ -849,6 +899,7 @@ public final class Shardos implements AutoCloseable {
         if (gone.contains(node) || !sessions.accept(node, request.session(), request.sequence())) {
             return Protocol.bare(Protocol.Kind.REFUSED);
         }
+        heard(request.declared());
         leases.renewed(node, loop.nowNanos(), request.epoch());
         loop.execute(() -> {
             checkReady();
@@ -866,6 +917,21 @@ public final class Shardos implements AutoCloseable {
             return Protocol.lease(Protocol.Kind.PENDING, request.session(), request.sequence(), confirmedAgo);
         }
         return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
+    }
+
+    private byte[] announcement(Protocol.Request request) {
+        if (!sessions.accept(request.sender(), request.session(), request.sequence())) {
+            return Protocol.bare(Protocol.Kind.REFUSED);
+        }
+        heard(request.declared());
+        return Protocol.echo(Protocol.Kind.ANNOUNCED, request.session(), request.sequence());
+    }
+
+    private void heard(Member member) {
+        if (!member.equals(attributes.put(member.id(), member))) {
+            loop.execute(() -> assign("heard node " + member.id() + " declare weight " + member.weight() + " in zone "
+                    + member.zone()));
+        }
     }
 
     private boolean claimsStillHold(int node, Epoch heldEpoch) {
@@ -967,10 +1033,23 @@ public final class Shardos implements AutoCloseable {
         private Duration leaseDuration = Duration.ofSeconds(10);
         private double leaseDrift = 0.01;
         private ReleaseConfirmation releaseConfirmation = ReleaseConfirmation.AUTOMATIC;
+        private int weight = 1;
+        private String zone = Member.DEFAULT_ZONE;
         private Loop loop;
         private Random random;
 
         private Builder() {
+        }
+
+        /**
+         * This node's share of shards and where it runs, weight 1 in {@link Member#DEFAULT_ZONE} by default; sent to
+         * the leader, and changeable later with {@link Shardos#declare(int, String)}.
+         */
+        public Builder declare(int weight, String zone) {
+            Member.of(0, weight, zone);
+            this.weight = weight;
+            this.zone = zone;
+            return this;
         }
 
         /**
