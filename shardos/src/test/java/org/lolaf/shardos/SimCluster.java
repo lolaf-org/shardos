@@ -17,12 +17,7 @@ package org.lolaf.shardos;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Random;
-import java.util.TreeMap;
+import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -140,9 +135,6 @@ final class SimCluster {
     /**
      * Every running node holds the same assignment, it is the latest the election published, and every shard is owned
      * by a running node.
-     */
-    /**
-     * A node's weight and zone: from its next start, and at once if it is running.
      */
     SimCluster declare(int id, int weight, String zone) {
         declared.put(id, Member.of(id, weight, zone));

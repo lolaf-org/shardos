@@ -15,26 +15,14 @@
  */
 package org.lolaf.shardos;
 
+import lombok.Value;
+import lombok.extern.slf4j.Slf4j;
+
 import java.security.SecureRandom;
 import java.time.Duration;
-import java.util.Arrays;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Optional;
-import java.util.OptionalInt;
-import java.util.OptionalLong;
-import java.util.Random;
-import java.util.Set;
-import java.util.TreeSet;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
-
-import lombok.extern.slf4j.Slf4j;
 
 /**
  * A node's view of the cluster's shards: built from a coordinator and a transport, started once, stopped once.
@@ -309,51 +297,14 @@ public final class Shardos implements AutoCloseable {
      * A renewal the leader answered: a lease ending at {@code expiresAt} on this node's clock, over the shards,
      * ascending, the node owned in the epoch it renewed on.
      */
-    private static final class Grant {
-        final long expiresAt;
-        final int[] shards;
+    @Value
+    private static class Grant {
+        long expiresAt;
+        int[] shards;
 
-        Grant(long expiresAt, int[] shards) {
-            this.expiresAt = expiresAt;
-            this.shards = shards;
-        }
     }
 
     // ------------------------------------------------------------------ leadership
-
-    private void onLeadership(Optional<Node> next, long term) {
-        boolean selfLeads = next.map(Node::isSelf).orElse(false);
-        // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
-        if (!next.equals(Optional.ofNullable(leader)) || selfLeads != leading || term != followedTerm) {
-            followedTerm = term;
-            // Only the leader of the term just before can be trusted gone: it cannot rejoin that term, while a node
-            // that left earlier may have restarted under a leadership this node never heard of.
-            OptionalInt previousLeaderLeft = leaderLeftInTerm == lastLeaderTerm && lastLeaderTerm + 1 == term
-                    ? OptionalInt.of(lastLeader) : OptionalInt.empty();
-            next.ifPresent(node -> {
-                lastLeader = node.id();
-                lastLeaderTerm = term;
-            });
-            leader = next.filter(node -> !node.isSelf()).orElse(null);
-            session = 0;
-            inFlight = false;
-            // A confirmation belongs to the leadership that received it; the next one must hear it again, or a shard
-            // it inherits as released waits for a confirmation already given.
-            toConfirm.addAll(confirmed);
-            if (selfLeads) {
-                lead(term, previousLeaderLeft);
-            }
-        }
-        if (!selfLeads && leading) {
-            leading = false;
-            planning = false;
-            servedAssignment = null;
-            leaderView = null;
-            sessions.clear();
-        }
-        refresh();
-        pump();
-    }
 
     private void lead(long term, OptionalInt previousLeaderLeft) {
         leading = true;
@@ -494,13 +445,6 @@ public final class Shardos implements AutoCloseable {
         scheduleReplan(published, now);
     }
 
-    /**
-     * A move waiting on an owner that neither confirms nor renews proceeds when that owner's lease runs out.
-     */
-    /**
-     * A holder's shards may go elsewhere only once a quorum confirmed this leadership after its lease ran out: before,
-     * a successor this node has not heard of may have extended that lease.
-     */
     private boolean confirmedSinceExpiry(int node) {
         OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
         return confirmedAt.isPresent() && confirmedAt.getAsLong() > leases.expiresAt(node);
@@ -532,49 +476,6 @@ public final class Shardos implements AutoCloseable {
             known.keySet().stream().sorted().limit(known.size() - HISTORY).collect(Collectors.toList()).forEach(known::remove);
         }
     }
-
-    // ------------------------------------------------------------------ membership
-
-    private void onDeparted(int node) {
-        if (node == lastLeader) {
-            leaderLeftInTerm = lastLeaderTerm;
-        }
-        silentSince.remove(node);
-        leases.departed(node);
-        if (gone.add(node)) {
-            assign("saw node " + node + " leave");
-            checkReady();
-        }
-    }
-
-    /**
-     * Silence moves nothing until it has lasted the grace period: a paused node looks exactly like a dead one, and
-     * moving its shards on every pause would reshuffle them for nothing. A node that flaps restarts the wait.
-     */
-    private void onUnreachable(int node) {
-        if (gone.contains(node)) {
-            return;
-        }
-        long silence = ++silences;
-        silentSince.put(node, silence);
-        loop.schedule(() -> {
-            if (Long.valueOf(silence).equals(silentSince.get(node))) {
-                silentSince.remove(node);
-                gone.add(node);
-                assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
-                checkReady();
-            }
-        }, silenceGrace.toMillis());
-    }
-
-    private void onReachable(int node) {
-        silentSince.remove(node);
-        if (gone.remove(node)) {
-            assign("saw node " + node + " come back");
-        }
-    }
-
-    // ------------------------------------------------------------------ following
 
     private void onPublished(Node from, Epoch epoch) {
         if (from.isSelf()) {
@@ -994,8 +895,81 @@ public final class Shardos implements AutoCloseable {
                     return;
                 }
                 currentLeaderTerm = term;
-                Shardos.this.onLeadership(leader, term);
+                onLeadershipInternal(leader, term);
             });
+        }
+
+        /**
+         * Silence moves nothing until it has lasted the grace period: a paused node looks exactly like a dead one, and
+         * moving its shards on every pause would reshuffle them for nothing. A node that flaps restarts the wait.
+         */
+        private void onUnreachableInternal(int node) {
+            if (gone.contains(node)) {
+                return;
+            }
+            long silence = ++silences;
+            silentSince.put(node, silence);
+            loop.schedule(() -> {
+                if (Long.valueOf(silence).equals(silentSince.get(node))) {
+                    silentSince.remove(node);
+                    gone.add(node);
+                    assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
+                    checkReady();
+                }
+            }, silenceGrace.toMillis());
+        }
+
+        private void onLeadershipInternal(Optional<Node> next, long term) {
+            boolean selfLeads = next.map(Node::isSelf).orElse(false);
+            // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
+            if (!next.equals(Optional.ofNullable(leader)) || selfLeads != leading || term != followedTerm) {
+                followedTerm = term;
+                // Only the leader of the term just before can be trusted gone: it cannot rejoin that term, while a node
+                // that left earlier may have restarted under a leadership this node never heard of.
+                OptionalInt previousLeaderLeft = leaderLeftInTerm == lastLeaderTerm && lastLeaderTerm + 1 == term
+                        ? OptionalInt.of(lastLeader) : OptionalInt.empty();
+                next.ifPresent(node -> {
+                    lastLeader = node.id();
+                    lastLeaderTerm = term;
+                });
+                leader = next.filter(node -> !node.isSelf()).orElse(null);
+                session = 0;
+                inFlight = false;
+                // A confirmation belongs to the leadership that received it; the next one must hear it again, or a shard
+                // it inherits as released waits for a confirmation already given.
+                toConfirm.addAll(confirmed);
+                if (selfLeads) {
+                    lead(term, previousLeaderLeft);
+                }
+            }
+            if (!selfLeads && leading) {
+                leading = false;
+                planning = false;
+                servedAssignment = null;
+                leaderView = null;
+                sessions.clear();
+            }
+            refresh();
+            pump();
+        }
+
+        private void onReachableInternal(int node) {
+            silentSince.remove(node);
+            if (gone.remove(node)) {
+                assign("saw node " + node + " come back");
+            }
+        }
+
+        private void onDepartedInternal(int node) {
+            if (node == lastLeader) {
+                leaderLeftInTerm = lastLeaderTerm;
+            }
+            silentSince.remove(node);
+            leases.departed(node);
+            if (gone.add(node)) {
+                assign("saw node " + node + " leave");
+                checkReady();
+            }
         }
 
         @Override
@@ -1005,17 +979,17 @@ public final class Shardos implements AutoCloseable {
 
         @Override
         public void onDeparted(int nodeId) {
-            loop.execute(() -> Shardos.this.onDeparted(nodeId));
+            loop.execute(() -> onDepartedInternal(nodeId));
         }
 
         @Override
         public void onUnreachable(int nodeId) {
-            loop.execute(() -> Shardos.this.onUnreachable(nodeId));
+            loop.execute(() -> onUnreachableInternal(nodeId));
         }
 
         @Override
         public void onReachable(int nodeId) {
-            loop.execute(() -> Shardos.this.onReachable(nodeId));
+            loop.execute(() -> onReachableInternal(nodeId));
         }
     }
 

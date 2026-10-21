@@ -15,16 +15,11 @@
  */
 package org.lolaf.shardos;
 
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.List;
-import java.util.Map;
-import java.util.OptionalInt;
-import java.util.TreeMap;
-
 import lombok.AccessLevel;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
+
+import java.util.*;
 
 /**
  * Which node owns each shard in one epoch, which node is releasing it, and which nodes stand by for it.
@@ -151,13 +146,6 @@ public final class Assignment {
         return node == NOBODY ? OptionalInt.empty() : OptionalInt.of(node);
     }
 
-    private static int requireNode(int node) {
-        if (node < 0 || node > MAX_NODE_ID) {
-            throw new IllegalArgumentException("node id must be 0 to " + MAX_NODE_ID + ", but was " + node);
-        }
-        return node;
-    }
-
     /**
      * Builds an assignment shard by shard. Every shard starts with no owner, nobody releasing it and no standby.
      */
@@ -257,6 +245,13 @@ public final class Assignment {
                 }
             }
             return new Assignment(this);
+        }
+
+        private static int requireNode(int node) {
+            if (node < 0 || node > MAX_NODE_ID) {
+                throw new IllegalArgumentException("node id must be 0 to " + MAX_NODE_ID + ", but was " + node);
+            }
+            return node;
         }
     }
 }

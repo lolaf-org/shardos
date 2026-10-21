@@ -15,34 +15,11 @@
  */
 package org.lolaf.shardos.primos;
 
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
-
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.nio.file.Path;
-import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentSkipListMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.lolaf.primos.ClusterConfig;
-import org.lolaf.primos.Peer;
-import org.lolaf.primos.PrimosNode;
-import org.lolaf.primos.Role;
-import org.lolaf.primos.Timings;
+import org.lolaf.primos.*;
 import org.lolaf.primos.store.FileStateStore;
 import org.lolaf.primos.transport.Ports;
 import org.lolaf.primos.transport.UdpTransport;
@@ -50,6 +27,21 @@ import org.lolaf.shardos.Handover;
 import org.lolaf.shardos.ShardCount;
 import org.lolaf.shardos.Shardos;
 import org.lolaf.shardos.http.JdkHttpTransport;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Three nodes on real sockets, primos electing over UDP and shardos fetching and renewing over HTTP, with the
@@ -149,7 +141,7 @@ class ShardosOverPrimosTest {
 
         await().atMost(LEASE.multipliedBy(2)).until(() -> everyShardActedOnOnce(members.keySet())
                 && members.get(3).shardos.ownedShards().length == SHARDS / 2);
-        assertThat(members.get(1).shardos.assignment().get().members()).extracting(member -> member.zone())
+        assertThat(members.get(1).shardos.assignment().orElseThrow().members()).extracting(org.lolaf.shardos.Member::zone)
                 .containsExactly("a", "a", "b");
     }
 
