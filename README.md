@@ -62,6 +62,11 @@ if (ownership.map(Ownership::isMine).orElse(false)) {
 Before acting on a shard, read [Handover](docs/handover.md): which mode you pick decides what your backend must do with
 that epoch.
 
+## Examples
+
+[`shardos-examples`](shardos-examples/README.md) runs a whole cluster in one process: a quickstart, fenced writes, a
+drain with no overlap, and placement over zones.
+
 ## Documentation
 
 Everything else is in the [documentation](docs/README.md).

@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -59,6 +60,7 @@ public final class JdkHttpTransport implements Transport {
     private final Duration requestTimeout;
     private final int maxBodyBytes;
     private final int maxAnswerBytes;
+    private final ExecutorService clientThreads;
     private final HttpClient client;
     private HttpServer server;
     private ExecutorService serverThreads;
@@ -70,7 +72,12 @@ public final class JdkHttpTransport implements Transport {
         this.requestTimeout = builder.requestTimeout;
         this.maxBodyBytes = builder.maxBodyBytes;
         this.maxAnswerBytes = builder.maxAnswerBytes;
-        this.client = HttpClient.newBuilder().connectTimeout(builder.connectTimeout).build();
+        // The client's own default threads outlive close(): Java 11's HttpClient cannot be closed.
+        this.clientThreads = Executors.newCachedThreadPool(daemonThreads("shardos-http-client-"));
+        this.client = HttpClient.newBuilder()
+                .connectTimeout(builder.connectTimeout)
+                .executor(clientThreads)
+                .build();
     }
 
     public static Builder builder() {
@@ -87,12 +94,7 @@ public final class JdkHttpTransport implements Transport {
         } catch (IOException e) {
             throw new UncheckedIOException("cannot listen on " + bindHost + ":" + portOf(self.id()), e);
         }
-        AtomicInteger count = new AtomicInteger();
-        serverThreads = Executors.newFixedThreadPool(2, runnable -> {
-            Thread thread = new Thread(runnable, "shardos-http-" + self.id() + "-" + count.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        });
+        serverThreads = Executors.newFixedThreadPool(2, daemonThreads("shardos-http-" + self.id() + "-"));
         server.setExecutor(serverThreads);
         server.createContext(PATH, exchange -> serve(exchange, handler));
         server.start();
@@ -146,6 +148,16 @@ public final class JdkHttpTransport implements Transport {
             serverThreads.shutdownNow();
             server = null;
         }
+        clientThreads.shutdownNow();
+    }
+
+    private static ThreadFactory daemonThreads(String prefix) {
+        AtomicInteger count = new AtomicInteger();
+        return runnable -> {
+            Thread thread = new Thread(runnable, prefix + count.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
     }
 
     private int portOf(int nodeId) {

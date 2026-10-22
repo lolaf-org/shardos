@@ -3,6 +3,8 @@
 Start with [Getting started](getting-started.md), then read [Handover](handover.md) before your application acts on a
 shard.
 
+To see it run first, the [examples](../shardos-examples/README.md) each start a whole cluster in one process.
+
 | guide | what it answers |
 |-------|-----------------|
 | [Getting started](getting-started.md) | How do I start a node, ask who owns a key, hear when my shards change, and stop cleanly? |

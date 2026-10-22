@@ -85,6 +85,7 @@
     <modules>
         <module>shardos</module>
         <module>shardos-primos</module>
+        <module>shardos-examples</module>
     </modules>
 
     <scm child.scm.connection.inherit.append.path="false"
@@ -460,6 +461,10 @@
                             <!-- Upload and validate, do not publish automatically -->
                             <autoPublish>false</autoPublish>
                             <waitUntil>validated</waitUntil>
+                            <!-- central-publishing ignores maven.deploy.skip: a module missing here is published -->
+                            <excludeArtifacts>
+                                <excludeArtifact>shardos-examples</excludeArtifact>
+                            </excludeArtifacts>
                         </configuration>
                     </plugin>
                 </plugins>
