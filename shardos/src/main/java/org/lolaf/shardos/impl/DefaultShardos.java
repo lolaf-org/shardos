@@ -15,7 +15,14 @@
  */
 package org.lolaf.shardos.impl;
 
-import lombok.Value;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.Random;
+
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.shardos.api.Assignment;
 import org.lolaf.shardos.api.Coordinator;
@@ -25,7 +32,6 @@ import org.lolaf.shardos.api.Handover;
 import org.lolaf.shardos.api.Member;
 import org.lolaf.shardos.api.Node;
 import org.lolaf.shardos.api.Ownership;
-import org.lolaf.shardos.api.Placement;
 import org.lolaf.shardos.api.ReleaseConfirmation;
 import org.lolaf.shardos.api.ShardCount;
 import org.lolaf.shardos.api.Shardos;
@@ -33,85 +39,41 @@ import org.lolaf.shardos.api.ShardosSettings;
 import org.lolaf.shardos.api.ShardsListener;
 import org.lolaf.shardos.api.Transport;
 
-import java.security.SecureRandom;
-import java.time.Duration;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
-
 /**
- * Every change of state happens on one thread of its own, fed by the coordinator's events, so the logic takes no
+ * Holds the assignment in force and tells the listener what it means for this node; {@link Leading} and
+ * {@link Following} do the talking.
+ *
+ * <p>Every change of state happens on one thread of its own, fed by the coordinator's events, so the logic takes no
  * locks. Requests from other nodes are answered on the transport's threads, from what that thread last published and
  * from the lease table, which is built for it.
  */
 @Slf4j
 public final class DefaultShardos implements Shardos {
 
-    private static final long FIRST_RETRY_MILLIS = 50;
-    private static final long LAST_RETRY_MILLIS = 2_000;
-    private static final int HISTORY = 64;
-    // How soon to look again for a lease that ran out before the last quorum confirmation: one heartbeat, roughly.
-    private static final long CONFIRMATION_RETRY_MILLIS = 10;
     // How often a fenced node retries an announcement the leader has not acknowledged.
     private static final long ANNOUNCE_RETRY_MILLIS = 1_000;
 
     private final Coordinator coordinator;
     private final Transport transport;
     private final ShardCount shardCount;
-    private final Placement placement;
     private final Authenticator authenticator;
     private final ShardsListener listener;
-    private final Duration silenceGrace;
     private final Handover handover;
     private final long leaseMillis;
-    private final double leaseDrift;
     private final ReleaseConfirmation releaseConfirmation;
-    private final Sessions sessions;
-    private final Random random;
     private final Loop loop;
     private final int self;
+    private final Silences silences;
+    private final Succession succession = new Succession();
+    private final OwnLease lease;
+    private final Releases releases;
+    private final Leading leading;
+    private final Following following;
 
-    // Read on any thread.
-    private volatile boolean leading;
-    private volatile byte[] servedAssignment;
     private volatile Assignment current;
-    private volatile Grant grant;
-    private final Set<Integer> gone = ConcurrentHashMap.newKeySet();
-    private final Map<Epoch, Assignment> known = new ConcurrentHashMap<>();
-    private volatile Assignment leaderView;
-    private volatile boolean planning;
-    private final Leases leases;
-    // Every member's weight and zone as this node, leading, last heard them: written on the transport's threads.
-    private final Map<Integer, Member> attributes = new ConcurrentHashMap<>();
-
-    // The shardos thread only.
-    private Epoch wanted;
-    private int attempts;
-    private long leadingTerm;
-    private final Map<Integer, Long> silentSince = new HashMap<>();
-    private long silences;
-    private int[] active = new int[0];
     private volatile boolean closed;
-    private final Set<Integer> confirmed = new HashSet<>();
-    private final Set<Integer> toConfirm = new TreeSet<>();
-    private Epoch confirmationsSentFor;
-    private Node leader;
-    private long session;
-    private long sequence;
-    private boolean inFlight;
-    private boolean renewDue;
-    private boolean announceDue;
+    private int[] active = new int[0];
     private Member declared;
-    private boolean releaseDeferred;
-    private boolean inFlightAdoption;
-    // A new leadership publishes once even with nothing to move, so its term reaches every node's assignment.
-    private boolean firstPlan;
-    private long currentLeaderTerm;
-    private long followedTerm = -1;
-    private int lastLeader = -1;
-    private long lastLeaderTerm;
-    private long leaderLeftInTerm = -1;
-    private long replanAt = Long.MAX_VALUE;
 
     public DefaultShardos(ShardosSettings settings) {
         this(settings, null, null);
@@ -126,22 +88,29 @@ public final class DefaultShardos implements Shardos {
         this.coordinator = settings.coordinator();
         this.transport = settings.transport();
         this.shardCount = settings.shardCount();
-        this.placement = settings.placement();
         this.authenticator = settings.unauthenticated()
                 ? Authenticator.disabled()
                 : Authenticator.hmac(settings.secretAlgorithm(), settings.secrets());
         this.listener = settings.listener();
-        this.silenceGrace = settings.silenceGrace();
         this.handover = settings.handover();
-        this.leaseMillis = handover == Handover.ACKNOWLEDGED ? settings.leaseDuration().toMillis() : 0;
-        this.leaseDrift = settings.leaseDrift();
+        this.leaseMillis = leaseMillis(settings);
         this.releaseConfirmation = settings.releaseConfirmation();
         this.self = coordinator.selfId();
         this.loop = loop != null ? loop : Loop.thread("shardos-" + self);
-        this.random = random != null ? random : new SecureRandom();
-        this.sessions = new Sessions(this.random);
-        this.leases = new Leases(leaseMillis, leaseDrift);
+        Random sessionIds = random != null ? random : new SecureRandom();
+        this.silences = new Silences(this.loop, settings.silenceGrace());
+        this.lease = new OwnLease(this.loop, this::refresh);
+        this.releases = new Releases(self);
+        this.leading = new Leading(this, settings, authenticator, this.loop, sessionIds, silences);
+        this.following = new Following(this, settings, authenticator, this.loop, sessionIds, leading, lease, releases);
         this.declared = Member.of(self, settings.weight(), settings.zone());
+    }
+
+    /**
+     * Zero for {@link Handover#FENCED}, which has no leases.
+     */
+    static long leaseMillis(ShardosSettings settings) {
+        return settings.handover() == Handover.ACKNOWLEDGED ? settings.leaseDuration().toMillis() : 0;
     }
 
     private static void requireValid(ShardosSettings settings) {
@@ -187,8 +156,6 @@ public final class DefaultShardos implements Shardos {
             }
         }
     }
-
-    // ------------------------------------------------------------------ what the application reads
 
     @Override
     public Optional<Assignment> assignment() {
@@ -253,13 +220,11 @@ public final class DefaultShardos implements Shardos {
         Member next = Member.of(self, weight, zone);
         loop.execute(() -> {
             declared = next;
-            if (leading) {
-                attributes.put(self, next);
-                assign("declared weight " + weight + " in zone " + zone);
+            if (leading.isLeading()) {
+                leading.declared(next);
             } else {
-                announceDue = true;
-                renewDue = true;
-                pump();
+                following.announceSoon();
+                following.pump();
             }
         });
     }
@@ -270,14 +235,20 @@ public final class DefaultShardos implements Shardos {
         loop.execute(() -> confirm(shard));
     }
 
-    // ------------------------------------------------------------------ the lease, on any thread
+    Assignment current() {
+        return current;
+    }
+
+    Member declared() {
+        return declared;
+    }
 
     /**
      * The shards this node may act on under an assignment. A leader that has caught up and planned holds a lease from
      * its quorum's last confirmation, because nobody can renew it for it. Any other node, a new leader still catching
      * up included, holds what its last renewal validated: the shards it owned in the epoch it renewed on, of which it
      * keeps those still assigned to it now. A shard it gains waits for the next renewal, so no node can act on a shard
-     * by holding an assignment already outdated for it.
+     * by holding an assignment already outdated for it. Callable from any thread.
      */
     private int[] acting(Assignment assignment) {
         if (closed) {
@@ -290,291 +261,56 @@ public final class DefaultShardos implements Shardos {
         if (loop.nowNanos() >= leaseExpiry(assignment)) {
             return new int[0];
         }
-        if (leading && planning) {
+        if (leading.hasPlanned()) {
             return assigned;
         }
-        Grant held = grant;
-        int[] validated = held == null ? new int[0] : held.shards;
+        int[] validated = lease.shards();
         return Arrays.stream(assigned).filter(shard -> Arrays.binarySearch(validated, shard) >= 0).toArray();
     }
 
     private long leaseExpiry(Assignment assignment) {
-        long lease = assignment.leaseMillis() * 1_000_000;
-        if (leading && planning) {
+        if (leading.hasPlanned()) {
             OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-            return confirmedAt.isPresent() ? confirmedAt.getAsLong() + lease : Long.MIN_VALUE;
+            return confirmedAt.isPresent() ? confirmedAt.getAsLong() + assignment.leaseMillis() * 1_000_000 : Long.MIN_VALUE;
         }
-        Grant held = grant;
-        return held == null ? Long.MIN_VALUE : held.expiresAt;
+        return lease.expiresAt();
     }
 
     /**
-     * A renewal the leader answered: a lease ending at {@code expiresAt} on this node's clock, over the shards,
-     * ascending, the node owned in the epoch it renewed on.
+     * A leader catching up cannot renew with itself, so it gives itself what it answers others: an unbroken lease
+     * continues from its last quorum confirmation.
      */
-    @Value
-    private static class Grant {
-        long expiresAt;
-        int[] shards;
-
-    }
-
-    // ------------------------------------------------------------------ leadership
-
-    private void lead(long term, OptionalInt previousLeaderLeft) {
-        leading = true;
-        leadingTerm = term;
-        attributes.clear();
-        Assignment inForce = current;
-        if (inForce != null) {
-            inForce.members().forEach(member -> attributes.put(member.id(), member));
-        }
-        attributes.put(self, declared);
-        if (handover == Handover.FENCED) {
-            planning = true;
-            assign("leads term " + term);
-            return;
-        }
-        long now = loop.nowNanos();
-        leases.elected(now, coordinator.members().stream().map(Node::id).collect(Collectors.toList()),
-                previousLeaderLeft);
-        for (int shard : confirmed) {
-            leases.released(shard, self);
-        }
-        toConfirm.clear();
-        Assignment held = current;
-        leaderView = held;
-        if (held != null) {
-            remember(held);
-        }
-        planning = false;
-        log.info("node {} leads term {}; waiting for every member to renew, or {}ms, before planning", self, term,
-                (long) (leaseMillis * (1 + leaseDrift)));
-        loop.schedule(this::checkReady, (long) (leaseMillis * (1 + leaseDrift)) + 1);
-        checkReady();
-    }
-
-    /**
-     * A new leader plans only once it knows the newest assignment any live owner may act on: every member has renewed,
-     * saying what it holds, or has run out its lease. Planning from an older one could hand a shard back to a node that
-     * already released it.
-     */
-    private void checkReady() {
-        if (!leading || planning || handover != Handover.ACKNOWLEDGED) {
-            return;
-        }
-        long now = loop.nowNanos();
-        for (Node member : coordinator.members()) {
-            int id = member.id();
-            // A member counted gone is waited for too: being gone is a verdict on membership, not proof that it
-            // stopped acting under a lease the previous leader granted. Refused, it runs that lease out.
-            if (id != self && !leases.reported(id) && !leases.expired(id, now)) {
-                return;
-            }
-        }
-        Optional<Map.Entry<Integer, Epoch>> newest = leases.newestHeld();
-        Assignment view = leaderView;
-        if (newest.isPresent() && (view == null || newest.get().getValue().isAfter(view.epoch()))) {
-            adopt(newest.get().getKey(), newest.get().getValue());
-            return;
-        }
-        planning = true;
-        firstPlan = true;
-        assign("leads term " + leadingTerm);
-    }
-
-    private void adopt(int holder, Epoch epoch) {
-        Node from = coordinator.members().stream().filter(node -> node.id() == holder).findFirst().orElse(null);
-        if (from == null || inFlightAdoption) {
-            return;
-        }
-        inFlightAdoption = true;
-        transport.request(from, authenticator.sign(Protocol.held(self))).whenComplete((signed, failure) -> loop.execute(() -> {
-            inFlightAdoption = false;
-            Assignment adopted = failure == null ? decodeAssignment(signed) : null;
-            if (adopted != null && adopted.epoch().equals(epoch)) {
-                remember(adopted);
-                leaderView = adopted;
-                log.info("node {} adopted {} from node {}, newer than what it held", self, epoch, holder);
-                Assignment held = current;
-                if (held == null || adopted.epoch().isAfter(held.epoch())) {
-                    apply(adopted);
-                }
-            }
-            loop.schedule(this::checkReady, adopted != null ? 0 : FIRST_RETRY_MILLIS);
-        }));
-    }
-
-    /**
-     * Places the shards over the members still present, stages the move with an acknowledged handover, and publishes
-     * whatever changed. Only the leader assigns, and with an acknowledged handover only once it is ready.
-     */
-    private void assign(String why) {
-        if (!leading || !planning) {
-            return;
-        }
-        List<Member> members = coordinator.members().stream()
-                .filter(node -> !gone.contains(node.id()))
-                .map(node -> attributes.getOrDefault(node.id(), Member.of(node.id())))
-                .sorted(Comparator.comparingInt(Member::id))
-                .collect(Collectors.toList());
-        Assignment base = handover == Handover.ACKNOWLEDGED ? leaderView : current;
-        Assignment target = placement.place(Epoch.of(leadingTerm, 0), shardCount, members, Optional.ofNullable(base));
-        Assignment next = target;
-        long now = loop.nowNanos();
-        if (handover == Handover.ACKNOWLEDGED && base != null) {
-            next = HandoverPlan.stage(base, target, leases::isReleased, node -> node != self && confirmedSinceExpiry(node))
-                    .build();
-            if (HandoverPlan.sameShards(next, base) && base.members().equals(members) && !firstPlan) {
-                scheduleReplan(base, now);
-                return;
-            }
-        }
-        Optional<Epoch> epoch = coordinator.publish();
-        if (epoch.isEmpty()) {
-            // Leadership ended between being told and publishing; the next leader assigns.
-            leading = false;
-            planning = false;
-            return;
-        }
-        if (epoch.get().term() != leadingTerm) {
-            // The election moved on to a leadership this node has not been told of yet: what it planned belongs to the
-            // old one, and the new one starts by catching up, once its event arrives.
-            log.debug("node {} planned for term {} but the election is in term {}; not publishing", self, leadingTerm,
-                    epoch.get().term());
-            return;
-        }
-        wanted = null;
-        firstPlan = false;
-        Assignment published = next.stamped(epoch.get(), handover, leaseMillis, members);
-        remember(published);
-        leaderView = published;
-        servedAssignment = authenticator.sign(Protocol.assignment(AssignmentCodec.encode(published)));
-        for (int shard = 0; shard < shardCount.value(); shard++) {
-            if (published.releasing(shard).isEmpty()) {
-                leases.granted(shard);
-            }
-        }
-        log.info("node {} {} and published {} over {} members", self, why, published, members.size());
-        apply(published);
-        scheduleReplan(published, now);
-    }
-
-    private boolean confirmedSinceExpiry(int node) {
+    private void continueOwnLeaseWhileCatchingUp() {
         OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-        return confirmedAt.isPresent() && confirmedAt.getAsLong() > leases.expiresAt(node);
-    }
-
-    private void scheduleReplan(Assignment view, long now) {
-        if (handover != Handover.ACKNOWLEDGED) {
-            return;
-        }
-        long soonest = Long.MAX_VALUE;
-        for (int shard = 0; shard < shardCount.value(); shard++) {
-            OptionalInt holder = view.releasing(shard);
-            if (holder.isPresent() && holder.getAsInt() != self) {
-                soonest = Math.min(soonest, leases.expiresAt(holder.getAsInt()));
-            }
-        }
-        if (soonest < replanAt) {
-            replanAt = soonest;
-            loop.schedule(() -> {
-                replanAt = Long.MAX_VALUE;
-                assign("saw a lease run out");
-            }, soonest > now ? (soonest - now) / 1_000_000 + 1 : CONFIRMATION_RETRY_MILLIS);
-        }
-    }
-
-    private void remember(Assignment assignment) {
-        known.put(assignment.epoch(), assignment);
-        if (known.size() > HISTORY) {
-            known.keySet().stream().sorted().limit(known.size() - HISTORY).collect(Collectors.toList()).forEach(known::remove);
-        }
-    }
-
-    private void onPublished(Node from, Epoch epoch) {
-        if (from.isSelf()) {
+        if (!leading.isCatchingUp() || confirmedAt.isEmpty()) {
             return;
         }
         Assignment held = current;
-        if ((held != null && !epoch.isAfter(held.epoch())) || (wanted != null && !epoch.isAfter(wanted))) {
-            return;
-        }
-        wanted = epoch;
-        attempts = 0;
-        fetch(from, epoch);
+        long leaseNanos = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
+        lease.continueIfUnbrokenAt(confirmedAt.getAsLong(), confirmedAt.getAsLong() + leaseNanos);
     }
 
-    private void fetch(Node from, Epoch target) {
-        transport.request(from, authenticator.sign(Protocol.fetch(self)))
-                .whenComplete((answer, failure) -> loop.execute(() -> fetched(from, target, answer, failure)));
-    }
-
-    /**
-     * Applies the answer if it is the assignment asked for, gives up when the node no longer leads, and otherwise
-     * tries again: a follower can be told of a publication before the leader stores it.
-     */
-    private void fetched(Node from, Epoch target, byte[] signed, Throwable failure) {
-        if (!target.equals(wanted)) {
-            return;
-        }
-        String problem;
-        if (failure != null) {
-            problem = failure.toString();
-        } else {
-            try {
-                Protocol.Answer answer = Protocol.readAnswer(authenticator.verify(signed));
-                if (answer.kind() == Protocol.Kind.NOT_LEADER) {
-                    log.debug("node {} no longer leads; waiting for the next publication", from.id());
-                    wanted = null;
-                    return;
-                }
-                if (answer.kind() == Protocol.Kind.ASSIGNMENT) {
-                    Assignment fetched = AssignmentCodec.decode(answer.payload());
-                    if (fetched.handover() != handover) {
-                        log.error("node {} is configured for a {} handover but leader {} publishes {}: every node of"
-                                        + " a cluster must use the same, so {} is not applied", self, handover,
-                                from.id(), fetched.handover(), fetched.epoch());
-                        wanted = null;
-                        return;
-                    }
-                    Epoch epoch = fetched.epoch();
-                    if (epoch.term() == target.term() && epoch.version() >= target.version()) {
-                        wanted = null;
-                        apply(fetched);
-                        return;
-                    }
-                    problem = "it served " + epoch + " where " + target + " was published";
-                } else {
-                    problem = "it answered " + answer.kind();
-                }
-            } catch (IllegalArgumentException refused) {
-                problem = refused.getMessage();
-            }
-        }
-        long delay = Math.min(LAST_RETRY_MILLIS, FIRST_RETRY_MILLIS << Math.min(attempts, 6));
-        attempts++;
-        log.debug("fetching {} from node {} failed ({}); retrying in {}ms", target, from.id(), problem, delay);
-        loop.schedule(() -> {
-            if (target.equals(wanted)) {
-                fetch(from, target);
-            }
-        }, delay);
-    }
-
-    private void apply(Assignment next) {
+    void apply(Assignment next) {
         current = next;
-        renewDue = true;
+        following.renewSoon();
         log.info("node {} applied {}: {} shards assigned to it", self, next.epoch(), next.ownedBy(self).length);
         refresh();
-        pump();
+        following.pump();
+    }
+
+    /**
+     * An assignment this node published as the leader, which supersedes any it was still fetching.
+     */
+    void applyPublished(Assignment published) {
+        following.stopFetching();
+        apply(published);
     }
 
     /**
      * Tells the listener which shards this node gained and lost since it was last told, counting a shard as this
-     * node's only while its lease is live; then queues the confirmation of every shard it is releasing.
+     * node's only while its lease is live; then confirms, if it is up to shardos, every shard it is releasing.
      */
-    private void refresh() {
+    void refresh() {
         Assignment assignment = current;
         if (assignment == null) {
             return;
@@ -596,14 +332,7 @@ public final class DefaultShardos implements Shardos {
         if (handover != Handover.ACKNOWLEDGED) {
             return;
         }
-        confirmed.removeIf(shard -> assignment.releasing(shard).orElse(-1) != self);
-        toConfirm.removeIf(shard -> assignment.releasing(shard).orElse(-1) != self);
-        if (!assignment.epoch().equals(confirmationsSentFor)) {
-            // The leader forgets a release once it grants the shard, and a node that skipped a version granting it
-            // back and releasing it again cannot tell; a confirmation stays true until it sees the grant, so resend.
-            confirmationsSentFor = assignment.epoch();
-            toConfirm.addAll(confirmed);
-        }
+        releases.follow(assignment);
         if (releaseConfirmation == ReleaseConfirmation.AUTOMATIC) {
             for (int shard = 0; shard < shardCount.value(); shard++) {
                 if (assignment.releasing(shard).orElse(-1) == self && Arrays.binarySearch(now, shard) < 0) {
@@ -615,160 +344,24 @@ public final class DefaultShardos implements Shardos {
 
     private void confirm(int shard) {
         Assignment assignment = current;
-        if (assignment == null || assignment.releasing(shard).orElse(-1) != self || !confirmed.add(shard)) {
+        if (assignment == null || assignment.releasing(shard).orElse(-1) != self || !releases.confirm(shard)) {
             return;
         }
-        if (leading) {
-            leases.released(shard, self);
-            loop.execute(() -> assign("released shard " + shard + " itself"));
+        if (leading.isLeading()) {
+            leading.releasedItself(shard);
         } else {
-            toConfirm.add(shard);
-            pump();
+            releases.send(shard);
+            following.pump();
         }
     }
-
-    // ------------------------------------------------------------------ talking to the leader, one request at a time
 
     private void tick() {
-        renewDue = true;
-        releaseDeferred = false;
+        following.tick();
         continueOwnLeaseWhileCatchingUp();
         refresh();
-        pump();
+        following.pump();
         loop.schedule(this::tick, handover == Handover.ACKNOWLEDGED ? Math.max(1, leaseMillis / 3) : ANNOUNCE_RETRY_MILLIS);
     }
-
-    /**
-     * Sends the follower's next request, if none is in flight: a HELLO without a session; then, acknowledged, any
-     * release waiting, otherwise a renewal; fenced, an announcement once per session and per declaration. Called on
-     * every tick and whenever there may be something to send.
-     */
-    private void pump() {
-        if (leading || leader == null || inFlight) {
-            return;
-        }
-        boolean acknowledged = handover == Handover.ACKNOWLEDGED;
-        boolean releasing = acknowledged && !toConfirm.isEmpty() && !releaseDeferred;
-        boolean announcing = !acknowledged && announceDue;
-        if (session != 0 && !releasing && !announcing && !(acknowledged && renewDue)) {
-            return;
-        }
-        Node to = leader;
-        long term = currentLeaderTerm;
-        inFlight = true;
-        if (session == 0) {
-            long nonce = random.nextLong();
-            send(to, Protocol.hello(self, nonce), answer -> {
-                if (answer.kind() == Protocol.Kind.SESSION && answer.nonce() == nonce) {
-                    session = answer.session();
-                    sequence = 0;
-                    renewDue = true;
-                    announceDue = true;
-                }
-            });
-            return;
-        }
-        long sentSession = session;
-        long sentSequence = ++sequence;
-        if (announcing) {
-            Member announced = declared;
-            send(to, Protocol.announce(self, sentSession, sentSequence, announced), answer -> {
-                if (answer.kind() == Protocol.Kind.ANNOUNCED && echoes(answer, sentSession, sentSequence)
-                        && announced.equals(declared)) {
-                    announceDue = false;
-                } else {
-                    resetIfRefused(answer);
-                }
-            });
-            return;
-        }
-        if (releasing) {
-            int[] shards = toConfirm.stream().mapToInt(Integer::intValue).toArray();
-            Epoch under = current.epoch();
-            send(to, Protocol.release(self, sentSession, sentSequence, under, shards), answer -> {
-                if (answer.kind() == Protocol.Kind.RELEASED && echoes(answer, sentSession, sentSequence)) {
-                    for (int shard : shards) {
-                        toConfirm.remove(shard);
-                    }
-                } else if (answer.kind() == Protocol.Kind.STALE && echoes(answer, sentSession, sentSequence)) {
-                    releaseDeferred = true;
-                } else {
-                    resetIfRefused(answer);
-                }
-            });
-            return;
-        }
-        renewDue = false;
-        Assignment held = current;
-        Epoch heldEpoch = held == null ? null : held.epoch();
-        int[] claimed = held == null ? new int[0] : held.ownedBy(self);
-        long sentAt = loop.nowNanos();
-        long lease = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
-        send(to, Protocol.renew(self, sentSession, sentSequence, heldEpoch, declared), answer -> {
-            if (answer.kind() == Protocol.Kind.RENEWED && echoes(answer, sentSession, sentSequence)) {
-                extend(new Grant(sentAt + lease - answer.confirmedAgoNanos(), claimed));
-            } else if (answer.kind() == Protocol.Kind.PENDING && echoes(answer, sentSession, sentSequence)) {
-                Grant unbroken = grant;
-                if (unbroken != null && sentAt < unbroken.expiresAt) {
-                    extend(new Grant(sentAt + lease - answer.confirmedAgoNanos(), unbroken.shards));
-                }
-            } else if (answer.kind() == Protocol.Kind.STALE && echoes(answer, sentSession, sentSequence)) {
-                onPublished(to, Epoch.of(term, 1));
-            } else {
-                resetIfRefused(answer);
-            }
-        });
-    }
-
-    /**
-     * A leader catching up cannot renew with itself, so it gives itself what it answers others: an unbroken lease
-     * continues from its last quorum confirmation.
-     */
-    private void continueOwnLeaseWhileCatchingUp() {
-        Grant unbroken = grant;
-        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-        if (!leading || planning || unbroken == null || confirmedAt.isEmpty()
-                || confirmedAt.getAsLong() >= unbroken.expiresAt) {
-            return;
-        }
-        Assignment held = current;
-        long lease = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
-        extend(new Grant(confirmedAt.getAsLong() + lease, unbroken.shards));
-    }
-
-    private void extend(Grant next) {
-        grant = next;
-        loop.schedule(this::refresh, Math.max(0, next.expiresAt - loop.nowNanos()) / 1_000_000 + 1);
-    }
-
-    private void send(Node to, byte[] request, java.util.function.Consumer<Protocol.Answer> onAnswer) {
-        transport.request(to, authenticator.sign(request)).whenComplete((signed, failure) -> loop.execute(() -> {
-            inFlight = false;
-            if (failure == null && to.equals(leader)) {
-                try {
-                    onAnswer.accept(Protocol.readAnswer(authenticator.verify(signed)));
-                } catch (IllegalArgumentException bad) {
-                    log.debug("a bad answer from node {}: {}", to.id(), bad.getMessage());
-                }
-            }
-            refresh();
-            if (failure == null) {
-                pump();
-            }
-        }));
-    }
-
-    private static boolean echoes(Protocol.Answer answer, long session, long sequence) {
-        return answer.session() == session && answer.sequence() == sequence;
-    }
-
-    private void resetIfRefused(Protocol.Answer answer) {
-        if (answer.kind() == Protocol.Kind.REFUSED || answer.kind() == Protocol.Kind.NOT_LEADER) {
-            session = 0;
-        }
-    }
-
-    // ------------------------------------------------------------------ answering, on the transport's threads
 
     private byte[] answer(byte[] signed) {
         Protocol.Request request;
@@ -783,117 +376,27 @@ public final class DefaultShardos implements Shardos {
             return authenticator.sign(held == null ? Protocol.bare(Protocol.Kind.NONE_YET)
                     : Protocol.assignment(AssignmentCodec.encode(held)));
         }
-        if (!leading) {
-            return authenticator.sign(Protocol.bare(Protocol.Kind.NOT_LEADER));
-        }
-        switch (request.kind()) {
-            case FETCH: {
-                byte[] served = servedAssignment;
-                return served != null ? served : authenticator.sign(Protocol.bare(Protocol.Kind.NONE_YET));
-            }
-            case HELLO:
-                return authenticator.sign(Protocol.session(request.nonce(), sessions.open(request.sender())));
-            case RENEW:
-                return authenticator.sign(renewal(request));
-            case RELEASE:
-                return authenticator.sign(release(request));
-            case ANNOUNCE:
-                return authenticator.sign(announcement(request));
-            default:
-                return authenticator.sign(Protocol.bare(Protocol.Kind.REFUSED));
-        }
+        return leading.answer(request);
     }
 
-    /**
-     * A node the leader counts as gone is refused, which is how it is revoked: its lease then runs out on its own. A
-     * renewal is stale when the epoch it holds is unknown here or gives it a shard the leader's view does not. A leader
-     * still catching up vouches for no shard, since its view may be the older one, and answers pending: the node's
-     * lease continues if unbroken, so a leader change stops nobody. Without a quorum confirmation to bound it, stale.
-     */
-    private byte[] renewal(Protocol.Request request) {
-        int node = request.sender();
-        if (gone.contains(node) || !sessions.accept(node, request.session(), request.sequence())) {
-            return Protocol.bare(Protocol.Kind.REFUSED);
-        }
-        heard(request.declared());
-        leases.renewed(node, loop.nowNanos(), request.epoch());
-        loop.execute(() -> {
-            checkReady();
-            assign("heard node " + node + " renew");
-        });
-        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-        if (confirmedAt.isEmpty()) {
-            return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
-        }
-        long confirmedAgo = Math.max(0, loop.nowNanos() - confirmedAt.getAsLong());
-        if (request.epoch() == null || (planning && claimsStillHold(node, request.epoch()))) {
-            return Protocol.lease(Protocol.Kind.RENEWED, request.session(), request.sequence(), confirmedAgo);
-        }
-        if (!planning) {
-            return Protocol.lease(Protocol.Kind.PENDING, request.session(), request.sequence(), confirmedAgo);
-        }
-        return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
-    }
-
-    private byte[] announcement(Protocol.Request request) {
-        if (!sessions.accept(request.sender(), request.session(), request.sequence())) {
-            return Protocol.bare(Protocol.Kind.REFUSED);
-        }
-        heard(request.declared());
-        return Protocol.echo(Protocol.Kind.ANNOUNCED, request.session(), request.sequence());
-    }
-
-    private void heard(Member member) {
-        if (!member.equals(attributes.put(member.id(), member))) {
-            loop.execute(() -> assign("heard node " + member.id() + " declare weight " + member.weight() + " in zone "
-                    + member.zone()));
-        }
-    }
-
-    private boolean claimsStillHold(int node, Epoch heldEpoch) {
-        Assignment held = known.get(heldEpoch);
-        Assignment view = leaderView;
-        if (held == null || view == null) {
-            return false;
-        }
-        for (int shard : held.ownedBy(node)) {
-            if (view.owner(shard).orElse(-1) != node && view.releasing(shard).orElse(-1) != node) {
-                return false;
+    private void leadershipChanged(Optional<Node> next, long term) {
+        boolean selfLeads = next.map(Node::isSelf).orElse(false);
+        // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
+        if (!next.equals(Optional.ofNullable(following.leader())) || selfLeads != leading.isLeading()
+                || !succession.isFollowed(term)) {
+            OptionalInt previousLeaderLeft = succession.follow(next, term);
+            following.follow(next.filter(node -> !node.isSelf()).orElse(null), term);
+            releases.sendAllAgain();
+            if (selfLeads) {
+                releases.forgetUnsent();
+                leading.lead(term, previousLeaderLeft, releases.confirmed());
             }
         }
-        return true;
-    }
-
-    /**
-     * A leader still catching up may not yet know the assignment the release answers, so it says stale and the node
-     * sends it again later; once it has planned, its view is the newest there is, and a release it does not match is
-     * obsolete.
-     */
-    private byte[] release(Protocol.Request request) {
-        int node = request.sender();
-        if (!sessions.accept(node, request.session(), request.sequence())) {
-            return Protocol.bare(Protocol.Kind.REFUSED);
+        if (!selfLeads) {
+            leading.stepDown();
         }
-        if (!planning) {
-            return Protocol.echo(Protocol.Kind.STALE, request.session(), request.sequence());
-        }
-        Assignment view = leaderView;
-        for (int shard : request.shards()) {
-            if (view != null && shard < shardCount.value() && view.releasing(shard).orElse(-1) == node) {
-                leases.released(shard, node);
-            }
-        }
-        loop.execute(() -> assign("heard node " + node + " release"));
-        return Protocol.echo(Protocol.Kind.RELEASED, request.session(), request.sequence());
-    }
-
-    private Assignment decodeAssignment(byte[] signed) {
-        try {
-            Protocol.Answer answer = Protocol.readAnswer(authenticator.verify(signed));
-            return answer.kind() == Protocol.Kind.ASSIGNMENT ? AssignmentCodec.decode(answer.payload()) : null;
-        } catch (IllegalArgumentException bad) {
-            return null;
-        }
+        refresh();
+        following.pump();
     }
 
     /**
@@ -904,107 +407,44 @@ public final class DefaultShardos implements Shardos {
         @Override
         public void onLeadership(Optional<Node> leader, long term) {
             loop.execute(() -> {
-                // A leadership reported out of order, after a newer one, is history: acting on it would chase a node
-                // that no longer leads.
-                if (term < currentLeaderTerm) {
-                    return;
+                if (succession.isNewest(term)) {
+                    leadershipChanged(leader, term);
                 }
-                currentLeaderTerm = term;
-                onLeadershipInternal(leader, term);
             });
-        }
-
-        /**
-         * Silence moves nothing until it has lasted the grace period: a paused node looks exactly like a dead one, and
-         * moving its shards on every pause would reshuffle them for nothing. A node that flaps restarts the wait.
-         */
-        private void onUnreachableInternal(int node) {
-            if (gone.contains(node)) {
-                return;
-            }
-            long silence = ++silences;
-            silentSince.put(node, silence);
-            loop.schedule(() -> {
-                if (Long.valueOf(silence).equals(silentSince.get(node))) {
-                    silentSince.remove(node);
-                    gone.add(node);
-                    assign("lost node " + node + " after " + silenceGrace.toMillis() + "ms of silence");
-                    checkReady();
-                }
-            }, silenceGrace.toMillis());
-        }
-
-        private void onLeadershipInternal(Optional<Node> next, long term) {
-            boolean selfLeads = next.map(Node::isSelf).orElse(false);
-            // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
-            if (!next.equals(Optional.ofNullable(leader)) || selfLeads != leading || term != followedTerm) {
-                followedTerm = term;
-                // Only the leader of the term just before can be trusted gone: it cannot rejoin that term, while a node
-                // that left earlier may have restarted under a leadership this node never heard of.
-                OptionalInt previousLeaderLeft = leaderLeftInTerm == lastLeaderTerm && lastLeaderTerm + 1 == term
-                        ? OptionalInt.of(lastLeader) : OptionalInt.empty();
-                next.ifPresent(node -> {
-                    lastLeader = node.id();
-                    lastLeaderTerm = term;
-                });
-                leader = next.filter(node -> !node.isSelf()).orElse(null);
-                session = 0;
-                inFlight = false;
-                // A confirmation belongs to the leadership that received it; the next one must hear it again, or a shard
-                // it inherits as released waits for a confirmation already given.
-                toConfirm.addAll(confirmed);
-                if (selfLeads) {
-                    lead(term, previousLeaderLeft);
-                }
-            }
-            if (!selfLeads && leading) {
-                leading = false;
-                planning = false;
-                servedAssignment = null;
-                leaderView = null;
-                sessions.clear();
-            }
-            refresh();
-            pump();
-        }
-
-        private void onReachableInternal(int node) {
-            silentSince.remove(node);
-            if (gone.remove(node)) {
-                assign("saw node " + node + " come back");
-            }
-        }
-
-        private void onDepartedInternal(int node) {
-            if (node == lastLeader) {
-                leaderLeftInTerm = lastLeaderTerm;
-            }
-            silentSince.remove(node);
-            leases.departed(node);
-            if (gone.add(node)) {
-                assign("saw node " + node + " leave");
-                checkReady();
-            }
         }
 
         @Override
         public void onPublished(Node leader, Epoch epoch) {
-            loop.execute(() -> DefaultShardos.this.onPublished(leader, epoch));
+            loop.execute(() -> following.published(leader, epoch));
         }
 
         @Override
-        public void onDeparted(int nodeId) {
-            loop.execute(() -> onDepartedInternal(nodeId));
+        public void onDeparted(int node) {
+            loop.execute(() -> {
+                succession.departed(node);
+                leading.departed(node);
+                if (silences.departed(node)) {
+                    leading.assign("saw node " + node + " leave");
+                    leading.checkReady();
+                }
+            });
         }
 
         @Override
-        public void onUnreachable(int nodeId) {
-            loop.execute(() -> onUnreachableInternal(nodeId));
+        public void onUnreachable(int node) {
+            loop.execute(() -> silences.unreachable(node, () -> {
+                leading.assign("lost node " + node + " after " + silences.grace().toMillis() + "ms of silence");
+                leading.checkReady();
+            }));
         }
 
         @Override
-        public void onReachable(int nodeId) {
-            loop.execute(() -> onReachableInternal(nodeId));
+        public void onReachable(int node) {
+            loop.execute(() -> {
+                if (silences.reachable(node)) {
+                    leading.assign("saw node " + node + " come back");
+                }
+            });
         }
     }
 }
