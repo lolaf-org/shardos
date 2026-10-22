@@ -18,11 +18,22 @@ package org.lolaf.shardos.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Arrays;
+
 import org.junit.jupiter.api.Test;
 import org.lolaf.shardos.api.Epoch;
 import org.lolaf.shardos.api.Member;
 
 class ProtocolTest {
+
+    @Test
+    void every_kind_has_the_code_docs_protocol_md_gives_it() {
+        assertThat(Arrays.stream(Protocol.Kind.values()).map(kind -> kind.code() + " " + kind)).containsExactly(
+                "1 FETCH", "2 HELLO", "3 ASSIGNMENT", "4 NONE_YET", "5 NOT_LEADER", "6 SESSION", "7 REFUSED", "8 HELD",
+                "9 RENEW", "10 RENEWED", "11 STALE", "12 RELEASE", "13 RELEASED", "14 PENDING", "15 ANNOUNCE",
+                "16 ANNOUNCED");
+        assertThat(Protocol.VERSION).isEqualTo((byte) 1);
+    }
 
     @Test
     void requests_read_back() {

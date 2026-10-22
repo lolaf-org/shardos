@@ -15,28 +15,12 @@
  */
 package org.lolaf.shardos.impl;
 
-import java.util.Collection;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.OptionalInt;
-import java.util.OptionalLong;
-import java.util.Random;
+import lombok.extern.slf4j.Slf4j;
+import org.lolaf.shardos.api.*;
+
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
-
-import lombok.extern.slf4j.Slf4j;
-import org.lolaf.shardos.api.Assignment;
-import org.lolaf.shardos.api.Coordinator;
-import org.lolaf.shardos.api.Epoch;
-import org.lolaf.shardos.api.Handover;
-import org.lolaf.shardos.api.Member;
-import org.lolaf.shardos.api.Node;
-import org.lolaf.shardos.api.Placement;
-import org.lolaf.shardos.api.ShardCount;
-import org.lolaf.shardos.api.ShardosSettings;
-import org.lolaf.shardos.api.Transport;
 
 /**
  * The leader's side of a node: planning and publishing assignments, and answering followers.
@@ -212,20 +196,21 @@ final class Leading {
             return;
         }
         adopting = true;
-        transport.request(from, authenticator.sign(Protocol.held(self))).whenComplete((signed, failure) -> loop.execute(() -> {
-            adopting = false;
-            Assignment adopted = failure == null ? decodeAssignment(signed) : null;
-            if (adopted != null && adopted.epoch().equals(epoch)) {
-                history.remember(adopted);
-                view = adopted;
-                log.info("node {} adopted {} from node {}, newer than what it held", self, epoch, holder);
-                Assignment held = node.current();
-                if (held == null || adopted.epoch().isAfter(held.epoch())) {
-                    node.apply(adopted);
-                }
-            }
-            loop.schedule(this::checkReady, adopted != null ? 0 : ADOPTION_RETRY_MILLIS);
-        }));
+        transport.request(from, authenticator.sign(Protocol.held(self)))
+                .whenComplete((signed, failure) -> loop.execute(() -> {
+                    adopting = false;
+                    Assignment adopted = failure == null ? decodeAssignment(signed) : null;
+                    if (adopted != null && adopted.epoch().equals(epoch)) {
+                        history.remember(adopted);
+                        view = adopted;
+                        log.info("node {} adopted {} from node {}, newer than what it held", self, epoch, holder);
+                        Assignment held = node.current();
+                        if (held == null || adopted.epoch().isAfter(held.epoch())) {
+                            node.apply(adopted);
+                        }
+                    }
+                    loop.schedule(this::checkReady, adopted != null ? 0 : ADOPTION_RETRY_MILLIS);
+                }));
     }
 
     private Assignment decodeAssignment(byte[] signed) {

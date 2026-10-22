@@ -1,7 +1,7 @@
 # Handover: how a shard moves between nodes
 
 When an assignment changes, a shard can move from one node to another: a node joined, left, crashed, or the leader
-rebalanced. Shardos offers two ways to make that move, chosen with `handover(...)` on the builder. Every node of a
+rebalanced. Shardos offers two ways to make that move, chosen with `handover(...)` in the settings. Every node of a
 cluster must use the same one; a node configured differently refuses the leader's assignment and logs an error naming
 both.
 
