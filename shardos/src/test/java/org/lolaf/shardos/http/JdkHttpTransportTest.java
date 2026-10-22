@@ -31,8 +31,8 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.lolaf.shardos.Node;
-import org.lolaf.shardos.RequestHandler;
+import org.lolaf.shardos.api.Node;
+import org.lolaf.shardos.api.RequestHandler;
 
 class JdkHttpTransportTest {
 

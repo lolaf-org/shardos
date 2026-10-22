@@ -33,9 +33,9 @@ import org.lolaf.primos.PeerDownReason;
 import org.lolaf.primos.PrimosNode;
 import org.lolaf.primos.store.MemoryStateStore;
 import org.lolaf.primos.transport.UdpTransport;
-import org.lolaf.shardos.CoordinatorListener;
-import org.lolaf.shardos.Epoch;
-import org.lolaf.shardos.Node;
+import org.lolaf.shardos.api.CoordinatorListener;
+import org.lolaf.shardos.api.Epoch;
+import org.lolaf.shardos.api.Node;
 
 class PrimosCoordinatorTest {
 

@@ -37,9 +37,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import lombok.extern.slf4j.Slf4j;
-import org.lolaf.shardos.Node;
-import org.lolaf.shardos.RequestHandler;
-import org.lolaf.shardos.Transport;
+import org.lolaf.shardos.api.Node;
+import org.lolaf.shardos.api.RequestHandler;
+import org.lolaf.shardos.api.Transport;
 
 /**
  * Shardos over HTTP, on the JDK's own server and client: {@code POST /shardos} with the signed bytes as the body.

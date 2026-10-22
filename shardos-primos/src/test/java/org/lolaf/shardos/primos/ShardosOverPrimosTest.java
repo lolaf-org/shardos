@@ -23,9 +23,10 @@ import org.lolaf.primos.*;
 import org.lolaf.primos.store.FileStateStore;
 import org.lolaf.primos.transport.Ports;
 import org.lolaf.primos.transport.UdpTransport;
-import org.lolaf.shardos.Handover;
-import org.lolaf.shardos.ShardCount;
-import org.lolaf.shardos.Shardos;
+import org.lolaf.shardos.api.Handover;
+import org.lolaf.shardos.api.ShardCount;
+import org.lolaf.shardos.api.Shardos;
+import org.lolaf.shardos.api.ShardosSettings;
 import org.lolaf.shardos.http.JdkHttpTransport;
 
 import java.io.IOException;
@@ -141,7 +142,7 @@ class ShardosOverPrimosTest {
 
         await().atMost(LEASE.multipliedBy(2)).until(() -> everyShardActedOnOnce(members.keySet())
                 && members.get(3).shardos.ownedShards().length == SHARDS / 2);
-        assertThat(members.get(1).shardos.assignment().orElseThrow().members()).extracting(org.lolaf.shardos.Member::zone)
+        assertThat(members.get(1).shardos.assignment().orElseThrow().members()).extracting(org.lolaf.shardos.api.Member::zone)
                 .containsExactly("a", "a", "b");
     }
 
@@ -182,7 +183,7 @@ class ShardosOverPrimosTest {
                 .clusterSecret(SECRET)
                 .build();
         Set<Integer> working = ConcurrentHashMap.newKeySet();
-        Shardos shardos = Shardos.builder()
+        Shardos shardos = Shardos.create(ShardosSettings.builder()
                 .listener((acquired, released, epoch) -> {
                     Arrays.stream(acquired).forEach(working::add);
                     if (released.length > 0) {
@@ -196,9 +197,9 @@ class ShardosOverPrimosTest {
                 .handover(Handover.ACKNOWLEDGED)
                 .leaseDuration(LEASE)
                 .silenceGrace(GRACE)
-                .declare(1, zone(id))
+                .zone(zone(id))
                 .secret(SECRET)
-                .build();
+                .build());
         shardos.start();
         primos.start();
         return new Member(primos, shardos, udp, working);

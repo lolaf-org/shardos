@@ -26,10 +26,10 @@ import org.lolaf.primos.Peer;
 import org.lolaf.primos.PeerDownReason;
 import org.lolaf.primos.PrimosListener;
 import org.lolaf.primos.PrimosNode;
-import org.lolaf.shardos.Coordinator;
-import org.lolaf.shardos.CoordinatorListener;
-import org.lolaf.shardos.Epoch;
-import org.lolaf.shardos.Node;
+import org.lolaf.shardos.api.Coordinator;
+import org.lolaf.shardos.api.CoordinatorListener;
+import org.lolaf.shardos.api.Epoch;
+import org.lolaf.shardos.api.Node;
 
 /**
  * Shardos coordinated by a primos node: its leader assigns, its application nodes own shards, and its heartbeats carry
