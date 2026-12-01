@@ -16,9 +16,9 @@
 package org.lolaf.shardos.primos;
 
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicLong;
 
 import lombok.RequiredArgsConstructor;
+import org.lolaf.primos.SendDropReason;
 import org.lolaf.primos.transport.Transport;
 
 /**
@@ -28,7 +28,6 @@ import org.lolaf.primos.transport.Transport;
 final class SeverableTransport implements Transport {
 
     private final Transport delegate;
-    private final AtomicLong dropped = new AtomicLong();
     private volatile boolean cut;
 
     void cut() {
@@ -36,12 +35,11 @@ final class SeverableTransport implements Transport {
     }
 
     @Override
-    public void send(int peerId, ByteBuffer datagram) {
+    public SendDropReason send(int peerId, ByteBuffer datagram) {
         if (cut) {
-            dropped.incrementAndGet();
-            return;
+            return null;
         }
-        delegate.send(peerId, datagram);
+        return delegate.send(peerId, datagram);
     }
 
     @Override
@@ -51,11 +49,6 @@ final class SeverableTransport implements Transport {
                 handler.onDatagram(datagram);
             }
         });
-    }
-
-    @Override
-    public long sendsDropped() {
-        return delegate.sendsDropped() + dropped.get();
     }
 
     @Override
