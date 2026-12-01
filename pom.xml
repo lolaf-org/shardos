@@ -43,7 +43,7 @@
         <project.build.outputTimestamp>2026-10-19T00:00:00Z</project.build.outputTimestamp>
         <maven.compiler.release>11</maven.compiler.release>
 
-        <primos.version>0.1.0-SNAPSHOT</primos.version>
+        <primos.version>0.9.0</primos.version>
         <slf4j.version>2.0.17</slf4j.version>
         <lombok.version>1.18.48</lombok.version>
         <junit.version>5.14.5</junit.version>
