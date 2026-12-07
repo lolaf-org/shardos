@@ -16,8 +16,6 @@ on:
         required: false
         default: false
         type: boolean
-      # Recovery, not routine. If prepare pushed and perform then failed, the tag is real and only the
-      # deployment is missing
       performOnly:
         description: 'Skip prepare and deploy an existing tag (set tag below)'
         required: false
@@ -37,13 +35,12 @@ permissions:
 
 jobs:
   release:
-    uses: lolaf-org/workflows/.github/workflows/maven-release.yml@v1.2.1
+    uses: lolaf-org/workflows/.github/workflows/maven-release.yml@v2.0.0
     with:
       release-version: ${{ inputs.releaseVersion }}
       development-version: ${{ inputs.developmentVersion }}
       dry-run: ${{ inputs.dryRun }}
       perform-only: ${{ inputs.performOnly }}
       tag: ${{ inputs.tag }}
-      java-version: '17'
       timeout-minutes: 45
     secrets: inherit

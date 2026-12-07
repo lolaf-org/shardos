@@ -1,6 +1,7 @@
 # Shardos
 
 [![build](https://github.com/lolaf-org/shardos/actions/workflows/build.yml/badge.svg)](https://github.com/lolaf-org/shardos/actions/workflows/build.yml)
+[![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=lolaf-org_shardos&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=lolaf-org_shardos)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE.txt)
 
 **Sharding for clustered Java applications.** A fixed set of shards is spread over the nodes of a cluster by its
