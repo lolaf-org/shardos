@@ -16,7 +16,7 @@
 
     <properties>
         <automatic.module.name>org.lolaf.shardos.examples</automatic.module.name>
-        <maven.deploy.skip>true</maven.deploy.skip>
+        <sonar.skip>true</sonar.skip>
     </properties>
 
     <dependencies>
@@ -35,16 +35,4 @@
             <scope>runtime</scope>
         </dependency>
     </dependencies>
-
-    <build>
-        <pluginManagement>
-            <plugins>
-                <plugin>
-                    <groupId>org.codehaus.mojo</groupId>
-                    <artifactId>exec-maven-plugin</artifactId>
-                    <version>3.8.0</version>
-                </plugin>
-            </plugins>
-        </pluginManagement>
-    </build>
 </project>

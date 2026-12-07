@@ -1,0 +1,22 @@
+name: sonar
+
+# Weekly on main, or by hand from the branch to analyse.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7 4 * * 0'
+
+concurrency:
+  group: sonar-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sonar:
+    uses: lolaf-org/workflows/.github/workflows/maven-sonar.yml@v2.0.0
+    with:
+      extra-maven-args: -T1C -Dmaven.test.failure.ignore=true
+      timeout-minutes: 45
+    secrets: inherit
