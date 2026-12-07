@@ -33,7 +33,7 @@ class OwnershipTest {
 
     @Test
     void every_node_agrees_who_owns_a_key_and_in_which_epoch() {
-        SimCluster cluster = settled(2);
+        SimCluster cluster = SimCluster.of(2, 3).settle();
         int shard = ShardCount.of(64).shardOf("customer-42");
 
         Ownership seenBy1 = cluster.node(1).ownership("customer-42").get();
@@ -52,7 +52,7 @@ class OwnershipTest {
 
     @Test
     void a_shard_that_moves_is_owned_under_a_newer_epoch() {
-        SimCluster cluster = settled(3);
+        SimCluster cluster = SimCluster.of(3, 3).settle();
         int shard = cluster.node(1).assignment().get().ownedBy(3)[0];
         Ownership before = cluster.node(1).ownership(shard).get();
 
@@ -64,12 +64,5 @@ class OwnershipTest {
         assertThat(after.owner()).isPresent().isNotEqualTo(before.owner());
         assertThat(after.epoch().isAfter(before.epoch()))
                 .as("the new owner's epoch is what lets a backend refuse the old one").isTrue();
-    }
-
-    private static SimCluster settled(long seed) {
-        SimCluster cluster = SimCluster.of(seed, 3).start();
-        cluster.election.elect(1);
-        assertThat(cluster.time.runUntil(cluster::converged, 5_000)).isTrue();
-        return cluster;
     }
 }

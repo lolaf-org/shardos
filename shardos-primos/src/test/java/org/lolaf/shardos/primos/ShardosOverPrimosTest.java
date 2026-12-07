@@ -15,34 +15,30 @@
  */
 package org.lolaf.shardos.primos;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.lolaf.primos.*;
-import org.lolaf.primos.store.FileStateStore;
-import org.lolaf.primos.transport.Ports;
-import org.lolaf.primos.transport.UdpTransport;
+import org.lolaf.primos.Role;
 import org.lolaf.shardos.api.Handover;
+import org.lolaf.shardos.api.Member;
 import org.lolaf.shardos.api.ShardCount;
-import org.lolaf.shardos.api.Shardos;
 import org.lolaf.shardos.api.ShardosSettings;
-import org.lolaf.shardos.http.JdkHttpTransport;
-
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.nio.file.Path;
-import java.time.Duration;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentSkipListMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 
 /**
  * Three nodes on real sockets, primos electing over UDP and shardos fetching and renewing over HTTP, with the
@@ -52,51 +48,42 @@ import static org.awaitility.Awaitility.await;
  */
 class ShardosOverPrimosTest {
 
-    private static final String LOOPBACK = "127.0.0.1";
-    private static final byte[] SECRET = "a-shared-shardos-secret".getBytes();
     private static final int SHARDS = 64;
     private static final Duration LEASE = Duration.ofSeconds(2);
     private static final Duration GRACE = Duration.ofSeconds(2);
     private static final long DRAIN_MILLIS = 100;
-    private static final Timings FAST = Timings.builder()
-            .heartbeatInterval(Duration.ofMillis(25))
-            .electionTimeoutMin(Duration.ofMillis(150))
-            .electionTimeoutMax(Duration.ofMillis(300))
-            .probeInterval(Duration.ofMillis(100))
-            .build();
 
-    private final Map<Integer, Member> members = new ConcurrentSkipListMap<>();
+    private final Map<Integer, Set<Integer>> workingOn = new ConcurrentHashMap<>();
     private final List<String> overlaps = new CopyOnWriteArrayList<>();
-    private final int[] udpPorts = {Ports.free(), Ports.free(), Ports.free()};
-    private final int[] httpPorts = {freeTcpPort(), freeTcpPort(), freeTcpPort()};
-    // A restarted node must remember its term and vote, or it could vote twice in one term.
     @TempDir
     Path stores;
+    private LoopbackCluster cluster;
     private volatile boolean watching = true;
     private Thread monitor;
 
     @BeforeEach
     void start() {
+        cluster = new LoopbackCluster("shardos-test", 3, stores);
         for (int id = 1; id <= 3; id++) {
-            members.put(id, member(id));
+            start(id);
         }
         monitor = new Thread(this::watchForOverlaps, "overlap-monitor");
         monitor.setDaemon(true);
         monitor.start();
-        await().atMost(15, TimeUnit.SECONDS).until(() -> everyShardActedOnOnce(members.keySet()));
+        await().atMost(15, TimeUnit.SECONDS).until(() -> everyShardActedOnOnce(cluster.ids()));
     }
 
     @AfterEach
     void stop() throws InterruptedException {
         watching = false;
         monitor.join();
-        members.values().forEach(Member::crash);
+        cluster.crashAll();
         assertThat(overlaps).as("no shard acted on by two nodes at once").isEmpty();
     }
 
     @Test
     void three_nodes_act_on_every_shard_exactly_once() {
-        assertThat(everyShardActedOnOnce(members.keySet())).isTrue();
+        assertThat(everyShardActedOnOnce(cluster.ids())).isTrue();
     }
 
     @Test
@@ -105,7 +92,7 @@ class ShardosOverPrimosTest {
         List<Integer> survivors = without(leader);
 
         long stoppedAt = System.nanoTime();
-        members.get(leader).stopCleanly();
+        cluster.node(leader).stopCleanly();
 
         await().atMost(1, TimeUnit.SECONDS).until(() -> everyShardActedOnOnce(survivors));
         assertThat(Duration.ofNanos(System.nanoTime() - stoppedAt)).isLessThan(LEASE);
@@ -122,7 +109,7 @@ class ShardosOverPrimosTest {
         int before = acting(survivors);
 
         long crashedAt = System.nanoTime();
-        members.get(leader).crash();
+        cluster.node(leader).crash();
 
         long waitAtLeast = GRACE.toNanos();
         while (System.nanoTime() - crashedAt < waitAtLeast) {
@@ -138,11 +125,11 @@ class ShardosOverPrimosTest {
      */
     @Test
     void a_declaration_made_at_runtime_reaches_the_leader_over_the_wire() {
-        members.get(3).shardos.declare(2, zone(3));
+        cluster.node(3).shardos().declare(2, zone(3));
 
-        await().atMost(LEASE.multipliedBy(2)).until(() -> everyShardActedOnOnce(members.keySet())
-                && members.get(3).shardos.ownedShards().length == SHARDS / 2);
-        assertThat(members.get(1).shardos.assignment().orElseThrow().members()).extracting(org.lolaf.shardos.api.Member::zone)
+        await().atMost(LEASE.multipliedBy(2)).until(() -> everyShardActedOnOnce(cluster.ids())
+                && cluster.node(3).shardos().ownedShards().length == SHARDS / 2);
+        assertThat(cluster.node(1).shardos().assignment().orElseThrow().members()).extracting(Member::zone)
                 .containsExactly("a", "a", "b");
     }
 
@@ -152,38 +139,19 @@ class ShardosOverPrimosTest {
     @Test
     void a_follower_that_rejoins_takes_its_share_back_through_releases() {
         int follower = without(leader()).get(0);
-        members.get(follower).stopCleanly();
+        cluster.node(follower).stopCleanly();
         await().atMost(LEASE).until(() -> everyShardActedOnOnce(without(follower)));
 
-        members.put(follower, member(follower));
+        start(follower);
 
-        await().atMost(LEASE.multipliedBy(3)).until(() -> everyShardActedOnOnce(members.keySet())
-                && members.get(follower).shardos.ownedShards().length >= SHARDS / 3);
+        await().atMost(LEASE.multipliedBy(3)).until(() -> everyShardActedOnOnce(cluster.ids())
+                && cluster.node(follower).shardos().ownedShards().length >= SHARDS / 3);
     }
 
-    private Member member(int id) {
-        List<Peer> peers = new ArrayList<>();
-        JdkHttpTransport.Builder http = JdkHttpTransport.builder().bindHost(LOOPBACK);
-        for (int peer = 1; peer <= udpPorts.length; peer++) {
-            http.port(peer, httpPorts[peer - 1]);
-            if (peer != id) {
-                peers.add(Peer.application(peer, LOOPBACK, udpPorts[peer - 1]));
-            }
-        }
-        SeverableTransport udp = new SeverableTransport(UdpTransport.builder()
-                .bindAddress(new InetSocketAddress(LOOPBACK, udpPorts[id - 1]))
-                .peers(peers)
-                .clusterName("shardos-test")
-                .get());
-        PrimosNode primos = PrimosNode.builder()
-                .clusterConfig(ClusterConfig.builder().applicationName("shardos-test").nodeId(id).peers(peers)
-                        .timings(FAST).build())
-                .store(() -> new FileStateStore(stores.resolve("node-" + id)))
-                .transport(() -> udp)
-                .clusterSecret(SECRET)
-                .build();
+    private void start(int id) {
         Set<Integer> working = ConcurrentHashMap.newKeySet();
-        Shardos shardos = Shardos.create(ShardosSettings.builder()
+        workingOn.put(id, working);
+        cluster.start(id, ShardosSettings.builder()
                 .listener((acquired, released, epoch) -> {
                     Arrays.stream(acquired).forEach(working::add);
                     if (released.length > 0) {
@@ -191,31 +159,24 @@ class ShardosOverPrimosTest {
                         Arrays.stream(released).forEach(working::remove);
                     }
                 })
-                .coordinator(PrimosCoordinator.on(primos))
-                .transport(http.build())
                 .shardCount(ShardCount.of(SHARDS))
                 .handover(Handover.ACKNOWLEDGED)
                 .leaseDuration(LEASE)
                 .silenceGrace(GRACE)
-                .zone(zone(id))
-                .secret(SECRET)
-                .build());
-        shardos.start();
-        primos.start();
-        return new Member(primos, shardos, udp, working);
+                .zone(zone(id)));
     }
 
     private void watchForOverlaps() {
         while (watching) {
             int[] actedOnBy = new int[SHARDS];
-            for (Map.Entry<Integer, Member> member : members.entrySet()) {
-                for (int shard : member.getValue().working) {
+            workingOn.forEach((id, working) -> {
+                for (int shard : working) {
                     if (actedOnBy[shard] != 0) {
-                        overlaps.add("shard " + shard + " by node " + actedOnBy[shard] + " and node " + member.getKey());
+                        overlaps.add("shard " + shard + " by node " + actedOnBy[shard] + " and node " + id);
                     }
-                    actedOnBy[shard] = member.getKey();
+                    actedOnBy[shard] = id;
                 }
-            }
+            });
             Thread.onSpinWait();
         }
     }
@@ -223,7 +184,7 @@ class ShardosOverPrimosTest {
     private boolean everyShardActedOnOnce(Iterable<Integer> ids) {
         int[] count = new int[SHARDS];
         for (int id : ids) {
-            for (int shard : members.get(id).shardos.ownedShards()) {
+            for (int shard : cluster.node(id).shardos().ownedShards()) {
                 count[shard]++;
             }
         }
@@ -231,18 +192,22 @@ class ShardosOverPrimosTest {
     }
 
     private int acting(List<Integer> ids) {
-        return ids.stream().mapToInt(id -> members.get(id).shardos.ownedShards().length).sum();
+        return ids.stream().mapToInt(id -> cluster.node(id).shardos().ownedShards().length).sum();
     }
 
     private int leader() {
-        await().atMost(5, TimeUnit.SECONDS)
-                .until(() -> members.values().stream().filter(m -> m.primos.role() == Role.LEADER).count() == 1);
-        return members.entrySet().stream().filter(m -> m.getValue().primos.role() == Role.LEADER)
-                .findFirst().orElseThrow(AssertionError::new).getKey();
+        await().atMost(5, TimeUnit.SECONDS).until(() -> leaders().size() == 1);
+        return leaders().get(0);
+    }
+
+    private List<Integer> leaders() {
+        return cluster.ids().stream()
+                .filter(id -> cluster.node(id).primos().role() == Role.LEADER)
+                .collect(Collectors.toList());
     }
 
     private List<Integer> without(int id) {
-        List<Integer> others = new ArrayList<>(members.keySet());
+        List<Integer> others = new ArrayList<>(cluster.ids());
         others.remove(Integer.valueOf(id));
         return others;
     }
@@ -256,42 +221,6 @@ class ShardosOverPrimosTest {
             Thread.sleep(millis);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-        }
-    }
-
-    private static int freeTcpPort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    private static final class Member {
-        final PrimosNode primos;
-        final Shardos shardos;
-        final SeverableTransport udp;
-        final Set<Integer> working;
-
-        Member(PrimosNode primos, Shardos shardos, SeverableTransport udp, Set<Integer> working) {
-            this.primos = primos;
-            this.shardos = shardos;
-            this.udp = udp;
-            this.working = working;
-        }
-
-        /**
-         * Shardos first, so the node has stopped by the time primos tells the cluster it left.
-         */
-        void stopCleanly() {
-            shardos.close();
-            primos.stop();
-        }
-
-        void crash() {
-            udp.cut();
-            shardos.close();
-            primos.stop();
         }
     }
 }

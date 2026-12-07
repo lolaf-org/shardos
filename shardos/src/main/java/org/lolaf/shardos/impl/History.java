@@ -15,13 +15,12 @@
  */
 package org.lolaf.shardos.impl;
 
+import java.util.Optional;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+
 import org.lolaf.shardos.api.Assignment;
 import org.lolaf.shardos.api.Epoch;
-
-import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 /**
  * The last assignments a leader published or adopted, so it can tell what a renewing follower holds. Written on the
@@ -29,18 +28,22 @@ import java.util.stream.Collectors;
  */
 final class History {
 
-    private static final int SIZE = 64;
+    private static final int CAPACITY = 64;
 
-    private final Map<Epoch, Assignment> known = new ConcurrentHashMap<>();
+    private final ConcurrentNavigableMap<Epoch, Assignment> byEpoch;
+
+    History() {
+        this.byEpoch = new ConcurrentSkipListMap<>();
+    }
 
     void remember(Assignment assignment) {
-        known.put(assignment.epoch(), assignment);
-        if (known.size() > SIZE) {
-            known.keySet().stream().sorted().limit(known.size() - SIZE).collect(Collectors.toList()).forEach(known::remove);
+        byEpoch.put(assignment.epoch(), assignment);
+        while (byEpoch.size() > CAPACITY) {
+            byEpoch.pollFirstEntry();
         }
     }
 
     Optional<Assignment> get(Epoch epoch) {
-        return Optional.ofNullable(known.get(epoch));
+        return Optional.ofNullable(byEpoch.get(epoch));
     }
 }

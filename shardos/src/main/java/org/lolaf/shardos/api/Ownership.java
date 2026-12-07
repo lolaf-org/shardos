@@ -39,7 +39,7 @@ public class Ownership {
      * Empty while nobody owns the shard.
      */
     public OptionalInt owner() {
-        return owner < 0 ? OptionalInt.empty() : OptionalInt.of(owner);
+        return owner == Assignment.NOBODY ? OptionalInt.empty() : OptionalInt.of(owner);
     }
 
     /**

@@ -17,18 +17,17 @@ package org.lolaf.shardos.impl;
 
 import java.security.SecureRandom;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 
 import lombok.extern.slf4j.Slf4j;
 import org.lolaf.shardos.api.Assignment;
 import org.lolaf.shardos.api.Coordinator;
 import org.lolaf.shardos.api.CoordinatorListener;
 import org.lolaf.shardos.api.Epoch;
-import org.lolaf.shardos.api.Handover;
 import org.lolaf.shardos.api.Member;
 import org.lolaf.shardos.api.Node;
 import org.lolaf.shardos.api.Ownership;
@@ -40,8 +39,8 @@ import org.lolaf.shardos.api.ShardsListener;
 import org.lolaf.shardos.api.Transport;
 
 /**
- * Holds the assignment in force and tells the listener what it means for this node; {@link Leading} and
- * {@link Following} do the talking.
+ * Holds the assignment in force and tells the listener what it means for this node; {@link LeaderRole} and
+ * {@link FollowerRole} do the talking.
  *
  * <p>Every change of state happens on one thread of its own, fed by the coordinator's events, so the logic takes no
  * locks. Requests from other nodes are answered on the transport's threads, from what that thread last published and
@@ -50,29 +49,28 @@ import org.lolaf.shardos.api.Transport;
 @Slf4j
 public final class DefaultShardos implements Shardos {
 
-    // How often a fenced node retries an announcement the leader has not acknowledged.
-    private static final long ANNOUNCE_RETRY_MILLIS = 1_000;
+    private static final long FENCED_ANNOUNCE_RETRY_MILLIS = 1_000;
 
     private final Coordinator coordinator;
     private final Transport transport;
     private final ShardCount shardCount;
     private final Authenticator authenticator;
     private final ShardsListener listener;
-    private final Handover handover;
-    private final long leaseMillis;
+    private final LeaseTerms leaseTerms;
+    private final long tickMillis;
     private final ReleaseConfirmation releaseConfirmation;
     private final Loop loop;
-    private final int self;
+    private final int selfId;
     private final Silences silences;
-    private final Succession succession = new Succession();
-    private final OwnLease lease;
+    private final Succession succession;
+    private final OwnLease ownLease;
     private final Releases releases;
-    private final Leading leading;
-    private final Following following;
+    private final LeaderRole leaderRole;
+    private final FollowerRole followerRole;
 
     private volatile Assignment current;
     private volatile boolean closed;
-    private int[] active = new int[0];
+    private int[] reportedShards;
     private Member declared;
 
     public DefaultShardos(ShardosSettings settings) {
@@ -92,30 +90,26 @@ public final class DefaultShardos implements Shardos {
                 ? Authenticator.disabled()
                 : Authenticator.hmac(settings.secretAlgorithm(), settings.secrets());
         this.listener = settings.listener();
-        this.handover = settings.handover();
-        this.leaseMillis = leaseMillis(settings);
+        this.leaseTerms = LeaseTerms.of(settings);
+        this.tickMillis = leaseTerms.leased() ? leaseTerms.renewalMillis() : FENCED_ANNOUNCE_RETRY_MILLIS;
         this.releaseConfirmation = settings.releaseConfirmation();
-        this.self = coordinator.selfId();
-        this.loop = loop != null ? loop : Loop.thread("shardos-" + self);
+        this.selfId = coordinator.selfId();
+        this.loop = loop != null ? loop : new ThreadLoop("shardos-" + selfId);
         Random sessionIds = random != null ? random : new SecureRandom();
         this.silences = new Silences(this.loop, settings.silenceGrace());
-        this.lease = new OwnLease(this.loop, this::refresh);
-        this.releases = new Releases(self);
-        this.leading = new Leading(this, settings, authenticator, this.loop, sessionIds, silences);
-        this.following = new Following(this, settings, authenticator, this.loop, sessionIds, leading, lease, releases);
-        this.declared = Member.of(self, settings.weight(), settings.zone());
-    }
-
-    /**
-     * Zero for {@link Handover#FENCED}, which has no leases.
-     */
-    static long leaseMillis(ShardosSettings settings) {
-        return settings.handover() == Handover.ACKNOWLEDGED ? settings.leaseDuration().toMillis() : 0;
+        this.succession = new Succession();
+        this.ownLease = new OwnLease(this.loop, this::refresh);
+        this.releases = new Releases(selfId);
+        this.leaderRole = new LeaderRole(this, settings, leaseTerms, authenticator, this.loop, sessionIds, silences);
+        this.followerRole = new FollowerRole(this, settings, leaseTerms, authenticator, this.loop, sessionIds, leaderRole,
+                ownLease, releases);
+        this.reportedShards = Shards.NONE;
+        this.declared = Member.of(selfId, settings.weight(), settings.zone());
     }
 
     private static void requireValid(ShardosSettings settings) {
         long leaseMillis = settings.leaseDuration().toMillis();
-        if (leaseMillis < 1 || leaseMillis > 0xFFFF_FFFFL) {
+        if (leaseMillis < 1 || leaseMillis > Assignment.MAX_LEASE_MILLIS) {
             throw new IllegalArgumentException("leaseDuration must be 1ms to 2^32ms, but was " + settings.leaseDuration());
         }
         if (settings.leaseDrift() < 0 || settings.leaseDrift() > 1) {
@@ -135,7 +129,7 @@ public final class DefaultShardos implements Shardos {
 
     @Override
     public void start() {
-        transport.start(Node.self(self), this::answer);
+        transport.start(Node.self(selfId), this::answer);
         coordinator.listen(new Events());
         loop.execute(this::tick);
     }
@@ -145,12 +139,12 @@ public final class DefaultShardos implements Shardos {
         closed = true;
         loop.shutdown();
         transport.close();
-        int[] stopped = active;
-        active = new int[0];
+        int[] stopped = reportedShards;
+        reportedShards = Shards.NONE;
         Assignment assignment = current;
         if (stopped.length > 0 && assignment != null) {
             try {
-                listener.onShardsChanged(new int[0], stopped, assignment.epoch());
+                listener.onShardsChanged(Shards.NONE, stopped, assignment.epoch());
             } catch (RuntimeException failure) {
                 log.error("a shards listener threw on closing; the node is closed regardless", failure);
             }
@@ -173,8 +167,8 @@ public final class DefaultShardos implements Shardos {
         if (assignment == null) {
             return Optional.empty();
         }
-        int owner = assignment.owner(shard).orElse(-1);
-        boolean mine = owner == self && Arrays.binarySearch(acting(assignment), shard) >= 0;
+        int owner = assignment.owner(shard).orElse(Assignment.NOBODY);
+        boolean mine = owner == selfId && Shards.contains(ownedUnder(assignment), shard);
         return Optional.of(new Ownership(shard, owner, mine, assignment.epoch()));
     }
 
@@ -202,13 +196,13 @@ public final class DefaultShardos implements Shardos {
     @Override
     public int[] ownedShards() {
         Assignment assignment = current;
-        return assignment == null ? new int[0] : acting(assignment);
+        return assignment == null ? Shards.NONE : ownedUnder(assignment);
     }
 
     @Override
     public Optional<Duration> leaseRemaining() {
         Assignment assignment = current;
-        if (handover != Handover.ACKNOWLEDGED || assignment == null || closed) {
+        if (!leaseTerms.leased() || assignment == null || closed) {
             return Optional.empty();
         }
         long left = leaseExpiry(assignment) - loop.nowNanos();
@@ -217,14 +211,14 @@ public final class DefaultShardos implements Shardos {
 
     @Override
     public void declare(int weight, String zone) {
-        Member next = Member.of(self, weight, zone);
+        Member next = Member.of(selfId, weight, zone);
         loop.execute(() -> {
             declared = next;
-            if (leading.isLeading()) {
-                leading.declared(next);
+            if (leaderRole.isLeading()) {
+                leaderRole.declared(next);
             } else {
-                following.announceSoon();
-                following.pump();
+                followerRole.announceSoon();
+                followerRole.pump();
             }
         });
     }
@@ -250,30 +244,28 @@ public final class DefaultShardos implements Shardos {
      * keeps those still assigned to it now. A shard it gains waits for the next renewal, so no node can act on a shard
      * by holding an assignment already outdated for it. Callable from any thread.
      */
-    private int[] acting(Assignment assignment) {
+    private int[] ownedUnder(Assignment assignment) {
         if (closed) {
-            return new int[0];
+            return Shards.NONE;
         }
-        int[] assigned = assignment.ownedBy(self);
-        if (handover != Handover.ACKNOWLEDGED) {
+        int[] assigned = assignment.ownedBy(selfId);
+        if (!leaseTerms.leased()) {
             return assigned;
         }
         if (loop.nowNanos() >= leaseExpiry(assignment)) {
-            return new int[0];
+            return Shards.NONE;
         }
-        if (leading.hasPlanned()) {
-            return assigned;
-        }
-        int[] validated = lease.shards();
-        return Arrays.stream(assigned).filter(shard -> Arrays.binarySearch(validated, shard) >= 0).toArray();
+        return leaderRole.isPlanning() ? assigned : Shards.both(assigned, ownLease.shards());
     }
 
     private long leaseExpiry(Assignment assignment) {
-        if (leading.hasPlanned()) {
-            OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-            return confirmedAt.isPresent() ? confirmedAt.getAsLong() + assignment.leaseMillis() * 1_000_000 : Long.MIN_VALUE;
+        if (!leaderRole.isPlanning()) {
+            return ownLease.expiresAt();
         }
-        return lease.expiresAt();
+        OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
+        return confirmedAt.isPresent()
+                ? confirmedAt.getAsLong() + TimeUnit.MILLISECONDS.toNanos(assignment.leaseMillis())
+                : Long.MIN_VALUE;
     }
 
     /**
@@ -282,27 +274,24 @@ public final class DefaultShardos implements Shardos {
      */
     private void continueOwnLeaseWhileCatchingUp() {
         OptionalLong confirmedAt = coordinator.leadershipConfirmedNanos();
-        if (!leading.isCatchingUp() || confirmedAt.isEmpty()) {
-            return;
+        if (leaderRole.isCatchingUp() && confirmedAt.isPresent()) {
+            ownLease.continueIfUnbrokenAt(confirmedAt.getAsLong(), confirmedAt.getAsLong() + leaseTerms.nanosUnder(current));
         }
-        Assignment held = current;
-        long leaseNanos = (held == null ? leaseMillis : held.leaseMillis()) * 1_000_000;
-        lease.continueIfUnbrokenAt(confirmedAt.getAsLong(), confirmedAt.getAsLong() + leaseNanos);
     }
 
     void apply(Assignment next) {
         current = next;
-        following.renewSoon();
-        log.info("node {} applied {}: {} shards assigned to it", self, next.epoch(), next.ownedBy(self).length);
+        followerRole.renewSoon();
+        log.info("node {} applied {}: {} shards assigned to it", selfId, next.epoch(), next.ownedBy(selfId).length);
         refresh();
-        following.pump();
+        followerRole.pump();
     }
 
     /**
      * An assignment this node published as the leader, which supersedes any it was still fetching.
      */
     void applyPublished(Assignment published) {
-        following.stopFetching();
+        followerRole.stopFetching();
         apply(published);
     }
 
@@ -315,52 +304,54 @@ public final class DefaultShardos implements Shardos {
         if (assignment == null) {
             return;
         }
-        int[] now = acting(assignment);
-        int[] before = active;
-        int[] acquired = Arrays.stream(now).filter(shard -> Arrays.binarySearch(before, shard) < 0).toArray();
-        int[] released = Arrays.stream(before).filter(shard -> Arrays.binarySearch(now, shard) < 0).toArray();
-        active = now;
-        if (acquired.length > 0 || released.length > 0) {
-            log.info("node {} under {}: {} shards, {} acquired, {} released", self, assignment.epoch(), now.length,
-                    acquired.length, released.length);
-            try {
-                listener.onShardsChanged(acquired, released, assignment.epoch());
-            } catch (RuntimeException failure) {
-                log.error("a shards listener threw on {}; the change is applied regardless", assignment.epoch(), failure);
-            }
-        }
-        if (handover != Handover.ACKNOWLEDGED) {
+        int[] owned = ownedUnder(assignment);
+        report(assignment.epoch(), owned);
+        if (!leaseTerms.leased()) {
             return;
         }
-        releases.follow(assignment);
+        releases.track(assignment);
         if (releaseConfirmation == ReleaseConfirmation.AUTOMATIC) {
-            for (int shard = 0; shard < shardCount.value(); shard++) {
-                if (assignment.releasing(shard).orElse(-1) == self && Arrays.binarySearch(now, shard) < 0) {
-                    confirm(shard);
-                }
-            }
+            shardCount.shards()
+                    .filter(shard -> assignment.isBeingReleasedBy(shard, selfId) && !Shards.contains(owned, shard))
+                    .forEach(this::confirm);
+        }
+    }
+
+    private void report(Epoch epoch, int[] owned) {
+        int[] acquired = Shards.without(owned, reportedShards);
+        int[] released = Shards.without(reportedShards, owned);
+        reportedShards = owned;
+        if (acquired.length == 0 && released.length == 0) {
+            return;
+        }
+        log.info("node {} under {}: {} shards, {} acquired, {} released", selfId, epoch, owned.length, acquired.length,
+                released.length);
+        try {
+            listener.onShardsChanged(acquired, released, epoch);
+        } catch (RuntimeException failure) {
+            log.error("a shards listener threw on {}; the change is applied regardless", epoch, failure);
         }
     }
 
     private void confirm(int shard) {
         Assignment assignment = current;
-        if (assignment == null || assignment.releasing(shard).orElse(-1) != self || !releases.confirm(shard)) {
+        if (assignment == null || !assignment.isBeingReleasedBy(shard, selfId) || !releases.confirm(shard)) {
             return;
         }
-        if (leading.isLeading()) {
-            leading.releasedItself(shard);
+        if (leaderRole.isLeading()) {
+            leaderRole.releasedItself(shard);
         } else {
-            releases.send(shard);
-            following.pump();
+            releases.queue(shard);
+            followerRole.pump();
         }
     }
 
     private void tick() {
-        following.tick();
+        followerRole.tick();
         continueOwnLeaseWhileCatchingUp();
         refresh();
-        following.pump();
-        loop.schedule(this::tick, handover == Handover.ACKNOWLEDGED ? Math.max(1, leaseMillis / 3) : ANNOUNCE_RETRY_MILLIS);
+        followerRole.pump();
+        loop.schedule(this::tick, tickMillis);
     }
 
     private byte[] answer(byte[] signed) {
@@ -369,34 +360,39 @@ public final class DefaultShardos implements Shardos {
             request = Protocol.readRequest(authenticator.verify(signed));
         } catch (IllegalArgumentException refused) {
             log.debug("refused a request: {}", refused.getMessage());
-            return authenticator.sign(Protocol.bare(Protocol.Kind.REFUSED));
+            return authenticator.sign(Protocol.bare(Protocol.AnswerKind.REFUSED));
         }
-        if (request.kind() == Protocol.Kind.HELD) {
-            Assignment held = current;
-            return authenticator.sign(held == null ? Protocol.bare(Protocol.Kind.NONE_YET)
-                    : Protocol.assignment(AssignmentCodec.encode(held)));
+        if (request.kind() != Protocol.RequestKind.HELD) {
+            return leaderRole.answer(request);
         }
-        return leading.answer(request);
+        Assignment assignment = current;
+        return authenticator.sign(assignment == null ? Protocol.bare(Protocol.AnswerKind.NONE_YET)
+                : Protocol.assignment(AssignmentCodec.encode(assignment)));
     }
 
     private void leadershipChanged(Optional<Node> next, long term) {
         boolean selfLeads = next.map(Node::isSelf).orElse(false);
         // A node re-elected in a new term starts its bookkeeping afresh, so the same leader in a new term is a change.
-        if (!next.equals(Optional.ofNullable(following.leader())) || selfLeads != leading.isLeading()
-                || !succession.isFollowed(term)) {
-            OptionalInt previousLeaderLeft = succession.follow(next, term);
-            following.follow(next.filter(node -> !node.isSelf()).orElse(null), term);
-            releases.sendAllAgain();
+        if (!next.equals(Optional.ofNullable(followerRole.leader())) || selfLeads != leaderRole.isLeading()
+                || !succession.isCurrent(term)) {
+            OptionalInt previousLeaderLeft = succession.advance(next, term);
+            followerRole.follow(next.filter(node -> !node.isSelf()).orElse(null), term);
+            releases.requeueAll();
             if (selfLeads) {
                 releases.forgetUnsent();
-                leading.lead(term, previousLeaderLeft, releases.confirmed());
+                leaderRole.lead(term, previousLeaderLeft, releases.confirmed());
             }
         }
         if (!selfLeads) {
-            leading.stepDown();
+            leaderRole.stepDown();
         }
         refresh();
-        following.pump();
+        followerRole.pump();
+    }
+
+    private void memberGone(String reason) {
+        leaderRole.replan(reason);
+        leaderRole.planOnceCaughtUp();
     }
 
     /**
@@ -407,7 +403,7 @@ public final class DefaultShardos implements Shardos {
         @Override
         public void onLeadership(Optional<Node> leader, long term) {
             loop.execute(() -> {
-                if (succession.isNewest(term)) {
+                if (succession.acceptIfNewest(term)) {
                     leadershipChanged(leader, term);
                 }
             });
@@ -415,34 +411,31 @@ public final class DefaultShardos implements Shardos {
 
         @Override
         public void onPublished(Node leader, Epoch epoch) {
-            loop.execute(() -> following.published(leader, epoch));
+            loop.execute(() -> followerRole.published(leader, epoch));
         }
 
         @Override
-        public void onDeparted(int node) {
+        public void onDeparted(int nodeId) {
             loop.execute(() -> {
-                succession.departed(node);
-                leading.departed(node);
-                if (silences.departed(node)) {
-                    leading.assign("saw node " + node + " leave");
-                    leading.checkReady();
+                succession.departed(nodeId);
+                leaderRole.departed(nodeId);
+                if (silences.departed(nodeId)) {
+                    memberGone("saw node " + nodeId + " leave");
                 }
             });
         }
 
         @Override
-        public void onUnreachable(int node) {
-            loop.execute(() -> silences.unreachable(node, () -> {
-                leading.assign("lost node " + node + " after " + silences.grace().toMillis() + "ms of silence");
-                leading.checkReady();
-            }));
+        public void onUnreachable(int nodeId) {
+            loop.execute(() -> silences.unreachable(nodeId,
+                    () -> memberGone("lost node " + nodeId + " after " + silences.grace().toMillis() + "ms of silence")));
         }
 
         @Override
-        public void onReachable(int node) {
+        public void onReachable(int nodeId) {
             loop.execute(() -> {
-                if (silences.reachable(node)) {
-                    leading.assign("saw node " + node + " come back");
+                if (silences.reachable(nodeId)) {
+                    leaderRole.replan("saw node " + nodeId + " come back");
                 }
             });
         }

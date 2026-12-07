@@ -40,7 +40,7 @@ import org.lolaf.shardos.api.ShardosSettings;
 class FollowerTest {
 
     private static final byte[] SECRET = "a-shardos-test-secret".getBytes(StandardCharsets.UTF_8);
-    private static final Authenticator AUTH = Authenticator.hmacSha256(SECRET);
+    private static final Authenticator AUTH = Authenticator.hmac("HmacSHA256", List.of(SECRET));
     private static final ShardCount SHARDS = ShardCount.of(8);
 
     private final Map<Integer, RequestHandler> network = InMemoryTransport.network();
@@ -81,7 +81,7 @@ class FollowerTest {
         Assignment assignment = assignment(Epoch.of(5, 2), 2, 2, 2, 2, 1, 1, 1, 1);
         Assignment older = assignment(Epoch.of(5, 1), 1, 1, 1, 1, 1, 1, 1, 1);
         ConcurrentLinkedQueue<byte[]> script = new ConcurrentLinkedQueue<>(List.of(
-                bare(Protocol.Kind.NONE_YET), answer(older), bare(Protocol.Kind.REFUSED)));
+                bare(Protocol.AnswerKind.NONE_YET), answer(older), bare(Protocol.AnswerKind.REFUSED)));
         leaderAnswers(() -> script.isEmpty() ? answer(assignment) : script.poll());
         follower.start();
 
@@ -107,7 +107,7 @@ class FollowerTest {
 
     @Test
     void an_answer_signed_with_another_secret_is_never_applied() {
-        Authenticator impostor = Authenticator.hmacSha256("not-the-secret".getBytes(StandardCharsets.UTF_8));
+        Authenticator impostor = Authenticator.hmac("HmacSHA256", List.of("not-the-secret".getBytes(StandardCharsets.UTF_8)));
         leaderAnswers(() -> impostor.sign(Protocol.assignment(AssignmentCodec.encode(
                 assignment(Epoch.of(5, 1), 2, 2, 2, 2, 2, 2, 2, 2)))));
         follower.start();
@@ -134,7 +134,7 @@ class FollowerTest {
 
     @Test
     void a_node_that_no_longer_leads_is_not_asked_again() throws InterruptedException {
-        leaderAnswers(() -> bare(Protocol.Kind.NOT_LEADER));
+        leaderAnswers(() -> bare(Protocol.AnswerKind.NOT_LEADER));
         follower.start();
 
         coordinator.published(1, Epoch.of(5, 1));
@@ -148,7 +148,7 @@ class FollowerTest {
     void a_newer_publication_supersedes_one_still_being_fetched() {
         Assignment newer = assignment(Epoch.of(6, 1), 2, 2, 2, 2, 2, 2, 2, 2);
         AtomicInteger asked = new AtomicInteger();
-        leaderAnswers(() -> asked.incrementAndGet() < 3 ? bare(Protocol.Kind.NONE_YET) : answer(newer));
+        leaderAnswers(() -> asked.incrementAndGet() < 3 ? bare(Protocol.AnswerKind.NONE_YET) : answer(newer));
         follower.start();
 
         coordinator.published(1, Epoch.of(5, 1));
@@ -192,18 +192,14 @@ class FollowerTest {
     }
 
     private static Assignment assignment(Epoch epoch, int... owners) {
-        Assignment.Builder builder = Assignment.builder(epoch, SHARDS);
-        for (int shard = 0; shard < owners.length; shard++) {
-            builder.owner(shard, owners[shard]);
-        }
-        return builder.build();
+        return TestAssignments.owned(epoch, SHARDS, owners);
     }
 
     private static byte[] answer(Assignment assignment) {
         return AUTH.sign(Protocol.assignment(AssignmentCodec.encode(assignment)));
     }
 
-    private static byte[] bare(Protocol.Kind kind) {
+    private static byte[] bare(Protocol.AnswerKind kind) {
         return AUTH.sign(Protocol.bare(kind));
     }
 }

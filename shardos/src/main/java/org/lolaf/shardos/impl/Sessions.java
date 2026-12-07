@@ -28,7 +28,7 @@ import java.util.Random;
 final class Sessions {
 
     private final Random random;
-    private final Map<Integer, long[]> current = new HashMap<>();
+    private final Map<Integer, Session> current;
 
     /**
      * @param random only has to make a new session differ from the old ones, since every request is signed anyway;
@@ -36,26 +36,27 @@ final class Sessions {
      */
     Sessions(Random random) {
         this.random = random;
+        this.current = new HashMap<>();
     }
 
-    synchronized long open(int node) {
-        long session;
+    synchronized long open(int nodeId) {
+        long id;
         do {
-            session = random.nextLong();
-        } while (session == 0);
-        current.put(node, new long[] {session, 0});
-        return session;
+            id = random.nextLong();
+        } while (id == 0);
+        current.put(nodeId, new Session(id));
+        return id;
     }
 
     /**
      * Whether a request on this session and sequence is fresh, recording it if so.
      */
-    synchronized boolean accept(int node, long session, long sequence) {
-        long[] state = current.get(node);
-        if (state == null || state[0] != session || sequence <= state[1]) {
+    synchronized boolean accept(int nodeId, long sessionId, long sequence) {
+        Session session = current.get(nodeId);
+        if (session == null || session.id != sessionId || sequence <= session.lastSequence) {
             return false;
         }
-        state[1] = sequence;
+        session.lastSequence = sequence;
         return true;
     }
 
@@ -64,5 +65,15 @@ final class Sessions {
      */
     synchronized void clear() {
         current.clear();
+    }
+
+    private static final class Session {
+
+        private final long id;
+        private long lastSequence;
+
+        private Session(long id) {
+            this.id = id;
+        }
     }
 }

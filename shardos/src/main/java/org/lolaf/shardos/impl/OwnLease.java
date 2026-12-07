@@ -15,6 +15,8 @@
  */
 package org.lolaf.shardos.impl;
 
+import java.util.concurrent.TimeUnit;
+
 import lombok.RequiredArgsConstructor;
 import lombok.Value;
 
@@ -23,8 +25,6 @@ import lombok.Value;
  */
 @RequiredArgsConstructor
 final class OwnLease {
-
-    private static final int[] NO_SHARDS = new int[0];
 
     private final Loop loop;
     private final Runnable onExpiry;
@@ -43,7 +43,7 @@ final class OwnLease {
      */
     int[] shards() {
         Grant held = grant;
-        return held == null ? NO_SHARDS : held.shards;
+        return held == null ? Shards.NONE : held.shards;
     }
 
     /**
@@ -51,7 +51,7 @@ final class OwnLease {
      */
     void extend(long expiresAt, int[] shards) {
         grant = new Grant(expiresAt, shards);
-        loop.schedule(onExpiry, Math.max(0, expiresAt - loop.nowNanos()) / 1_000_000 + 1);
+        loop.schedule(onExpiry, TimeUnit.NANOSECONDS.toMillis(Math.max(0, expiresAt - loop.nowNanos())) + 1);
     }
 
     /**

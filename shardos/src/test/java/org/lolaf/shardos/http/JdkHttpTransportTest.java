@@ -107,7 +107,7 @@ class JdkHttpTransportTest {
     @Test
     void an_oversized_request_is_refused_before_the_handler_sees_it() {
         List<byte[]> seen = new ArrayList<>();
-        JdkHttpTransport server = JdkHttpTransport.builder().bindHost("127.0.0.1").port(0).maxBodyBytes(10).build();
+        JdkHttpTransport server = JdkHttpTransport.builder().bindHost("127.0.0.1").port(0).maxRequestBytes(10).build();
         started.add(server);
         server.start(Node.self(1), body -> {
             seen.add(body);

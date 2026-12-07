@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -49,12 +50,12 @@ class LeaderOverHttpTest {
         coordinator.lead(3);
         await().atMost(5, TimeUnit.SECONDS).until(() -> leader.assignment().isPresent());
         JdkHttpTransport followerSide = JdkHttpTransport.builder().port(1, serverSide.boundAddress().getPort()).build();
-        Authenticator auth = Authenticator.hmacSha256(SECRET);
+        Authenticator auth = Authenticator.hmac("HmacSHA256", List.of(SECRET));
 
         byte[] signed = followerSide.request(Node.remote(1, "127.0.0.1"), auth.sign(Protocol.fetch(2))).join();
 
         Protocol.Answer answer = Protocol.readAnswer(auth.verify(signed));
-        assertThat(answer.kind()).isEqualTo(Protocol.Kind.ASSIGNMENT);
+        assertThat(answer.kind()).isEqualTo(Protocol.AnswerKind.ASSIGNMENT);
         assertThat(AssignmentCodec.decode(answer.payload())).isEqualTo(leader.assignment().get());
     }
 }

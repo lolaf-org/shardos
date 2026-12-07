@@ -15,12 +15,18 @@
  */
 package org.lolaf.shardos.api;
 
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
+import java.util.OptionalInt;
+import java.util.SortedMap;
+import java.util.TreeMap;
+
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
-
-import java.util.*;
 
 /**
  * Which node owns each shard in one epoch, which node is releasing it, and which nodes stand by for it.
@@ -46,9 +52,16 @@ public final class Assignment {
     public static final int MAX_STANDBYS = 15;
 
     /**
+     * The longest lease, so it fits the assignment's 32-bit field.
+     */
+    public static final long MAX_LEASE_MILLIS = 0xFFFF_FFFFL;
+
+    /**
      * The node id that fills a shard's slot while nobody holds it.
      */
     public static final int NOBODY = -1;
+
+    private static final int[] NO_STANDBYS = new int[0];
 
     private final Epoch epoch;
     private final ShardCount shardCount;
@@ -85,12 +98,22 @@ public final class Assignment {
         return present(owners[shard]);
     }
 
+    public boolean isOwnedBy(int shard, int nodeId) {
+        shardCount.requireShard(shard);
+        return owners[shard] == nodeId;
+    }
+
     /**
      * The node that must stop working on a shard before it is granted again, empty unless a handover is under way.
      */
     public OptionalInt releasing(int shard) {
         shardCount.requireShard(shard);
         return present(releasing[shard]);
+    }
+
+    public boolean isBeingReleasedBy(int shard, int nodeId) {
+        shardCount.requireShard(shard);
+        return releasing[shard] == nodeId;
     }
 
     /**
@@ -104,8 +127,16 @@ public final class Assignment {
     /**
      * The shards a node owns, in ascending order.
      */
-    public int[] ownedBy(int node) {
-        return Arrays.stream(shardIds()).filter(shard -> owners[shard] == node).toArray();
+    public int[] ownedBy(int nodeId) {
+        return shardCount.shards().filter(shard -> owners[shard] == nodeId).toArray();
+    }
+
+    /**
+     * Whether another assignment puts the same nodes in the same places, whatever its epoch.
+     */
+    public boolean hasSameShardsAs(Assignment other) {
+        return Arrays.equals(owners, other.owners) && Arrays.equals(releasing, other.releasing)
+                && Arrays.deepEquals(standbys, other.standbys);
     }
 
     /**
@@ -113,10 +144,8 @@ public final class Assignment {
      * before the election says which epoch publishes it.
      */
     public Assignment stamped(Epoch next, Handover nextHandover, long nextLeaseMillis, Collection<Member> placedWith) {
-        Map<Integer, Member> byId = new TreeMap<>();
-        addEach(byId, placedWith);
         return new Assignment(next, shardCount, nextHandover, requireLease(nextHandover, nextLeaseMillis),
-                List.copyOf(byId.values()), owners, releasing, standbys);
+                List.copyOf(Member.byId(placedWith).values()), owners, releasing, standbys);
     }
 
     @Override
@@ -124,32 +153,16 @@ public final class Assignment {
         return "Assignment(" + epoch + ", " + shardCount.value() + " shards)";
     }
 
-    private int[] shardIds() {
-        int[] ids = new int[owners.length];
-        Arrays.setAll(ids, shard -> shard);
-        return ids;
-    }
-
-    private static OptionalInt present(int node) {
-        return node == NOBODY ? OptionalInt.empty() : OptionalInt.of(node);
+    private static OptionalInt present(int nodeId) {
+        return nodeId == NOBODY ? OptionalInt.empty() : OptionalInt.of(nodeId);
     }
 
     private static long requireLease(Handover handover, long leaseMillis) {
-        if (handover == null) {
-            throw new NullPointerException("handover");
-        }
-        if (leaseMillis < 0 || leaseMillis > 0xFFFF_FFFFL || (handover == Handover.ACKNOWLEDGED && leaseMillis == 0)) {
+        Objects.requireNonNull(handover, "handover");
+        if (leaseMillis < 0 || leaseMillis > MAX_LEASE_MILLIS || (handover == Handover.ACKNOWLEDGED && leaseMillis == 0)) {
             throw new IllegalArgumentException("lease of " + leaseMillis + "ms is not valid for " + handover);
         }
         return leaseMillis;
-    }
-
-    private static void addEach(Map<Integer, Member> byId, Collection<Member> members) {
-        for (Member member : members) {
-            if (byId.putIfAbsent(member.id(), member) != null) {
-                throw new IllegalArgumentException("member " + member.id() + " is listed twice");
-            }
-        }
     }
 
     /**
@@ -162,26 +175,25 @@ public final class Assignment {
         private final int[] owners;
         private final int[] releasing;
         private final int[][] standbys;
-        private Handover handover = Handover.FENCED;
+        private Handover handover;
         private long leaseMillis;
-        private final Map<Integer, Member> members = new TreeMap<>();
+        private SortedMap<Integer, Member> members;
 
         private Builder(Epoch epoch, ShardCount shardCount) {
-            if (epoch == null || shardCount == null) {
-                throw new NullPointerException("epoch and shardCount are required");
-            }
-            this.epoch = epoch;
-            this.shardCount = shardCount;
+            this.epoch = Objects.requireNonNull(epoch, "epoch");
+            this.shardCount = Objects.requireNonNull(shardCount, "shardCount");
             this.owners = new int[shardCount.value()];
             this.releasing = new int[shardCount.value()];
             this.standbys = new int[shardCount.value()][];
+            this.handover = Handover.FENCED;
+            this.members = new TreeMap<>();
             Arrays.fill(owners, NOBODY);
             Arrays.fill(releasing, NOBODY);
-            Arrays.fill(standbys, new int[0]);
+            Arrays.fill(standbys, NO_STANDBYS);
         }
 
         /**
-         * @param leaseMillis positive for {@link Handover#ACKNOWLEDGED}, and at most what 32 bits hold
+         * @param leaseMillis positive for {@link Handover#ACKNOWLEDGED}, and at most {@link #MAX_LEASE_MILLIS}
          */
         public Builder handover(Handover handover, long leaseMillis) {
             this.leaseMillis = requireLease(handover, leaseMillis);
@@ -189,33 +201,34 @@ public final class Assignment {
             return this;
         }
 
+        /**
+         * @throws IllegalArgumentException when a member is listed twice
+         */
         public Builder members(Collection<Member> placedWith) {
-            addEach(members, placedWith);
+            this.members = Member.byId(placedWith);
             return this;
         }
 
-        public Builder owner(int shard, int node) {
+        public Builder owner(int shard, int nodeId) {
             shardCount.requireShard(shard);
-            owners[shard] = requireNode(node);
+            owners[shard] = Node.requireId(nodeId);
             return this;
         }
 
-        public Builder releasing(int shard, int node) {
+        public Builder releasing(int shard, int nodeId) {
             shardCount.requireShard(shard);
-            releasing[shard] = requireNode(node);
+            releasing[shard] = Node.requireId(nodeId);
             return this;
         }
 
-        public Builder standbys(int shard, int... nodes) {
+        public Builder standbys(int shard, int... nodeIds) {
             shardCount.requireShard(shard);
-            if (nodes.length > MAX_STANDBYS) {
+            if (nodeIds.length > MAX_STANDBYS) {
                 throw new IllegalArgumentException("a shard may have at most " + MAX_STANDBYS + " standbys, but "
-                        + shard + " was given " + nodes.length);
+                        + shard + " was given " + nodeIds.length);
             }
-            int[] copy = nodes.clone();
-            for (int node : copy) {
-                requireNode(node);
-            }
+            int[] copy = nodeIds.clone();
+            Arrays.stream(copy).forEach(Node::requireId);
             if (Arrays.stream(copy).distinct().count() != copy.length) {
                 throw new IllegalArgumentException("shard " + shard + " names a standby twice: " + Arrays.toString(copy));
             }
@@ -228,29 +241,22 @@ public final class Assignment {
          *                                  also its owner or the node releasing it
          */
         public Assignment build() {
-            for (int shard = 0; shard < owners.length; shard++) {
-                if (owners[shard] != NOBODY && releasing[shard] != NOBODY) {
-                    throw new IllegalArgumentException("shard " + shard + " has both an owner (" + owners[shard]
-                            + ") and a node releasing it (" + releasing[shard] + "); it is granted only once released");
-                }
-                for (int standby : standbys[shard]) {
-                    if (standby == owners[shard] || standby == releasing[shard]) {
-                        throw new IllegalArgumentException("shard " + shard + " has node " + standby
-                                + " as a standby for itself");
-                    }
-                }
-            }
-            int[][] standbysCopy = new int[standbys.length][];
-            Arrays.setAll(standbysCopy, shard -> standbys[shard].clone());
+            shardCount.shards().forEach(this::requireConsistent);
             return new Assignment(epoch, shardCount, handover, leaseMillis, List.copyOf(members.values()),
-                    owners.clone(), releasing.clone(), standbysCopy);
+                    owners.clone(), releasing.clone(), Arrays.stream(standbys).map(int[]::clone).toArray(int[][]::new));
         }
 
-        private static int requireNode(int node) {
-            if (node < 0 || node > MAX_NODE_ID) {
-                throw new IllegalArgumentException("node id must be 0 to " + MAX_NODE_ID + ", but was " + node);
+        private void requireConsistent(int shard) {
+            if (owners[shard] != NOBODY && releasing[shard] != NOBODY) {
+                throw new IllegalArgumentException("shard " + shard + " has both an owner (" + owners[shard]
+                        + ") and a node releasing it (" + releasing[shard] + "); it is granted only once released");
             }
-            return node;
+            for (int standby : standbys[shard]) {
+                if (standby == owners[shard] || standby == releasing[shard]) {
+                    throw new IllegalArgumentException("shard " + shard + " has node " + standby
+                            + " as a standby for itself");
+                }
+            }
         }
     }
 }

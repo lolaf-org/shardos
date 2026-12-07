@@ -78,10 +78,6 @@ class SimInvariantsTest {
     }
 
     private static Assignment assignment(Epoch epoch, int... owners) {
-        Assignment.Builder builder = Assignment.builder(epoch, SHARDS);
-        for (int shard = 0; shard < owners.length; shard++) {
-            builder.owner(shard, owners[shard]);
-        }
-        return builder.build();
+        return TestAssignments.owned(epoch, SHARDS, owners);
     }
 }

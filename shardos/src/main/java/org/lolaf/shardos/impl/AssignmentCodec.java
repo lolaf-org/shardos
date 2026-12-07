@@ -17,10 +17,9 @@ package org.lolaf.shardos.impl;
 
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import lombok.experimental.UtilityClass;
 import org.lolaf.shardos.api.Assignment;
@@ -54,44 +53,43 @@ class AssignmentCodec {
 
     private static final int MAGIC = 0x53485244;
     private static final byte FORMAT_VERSION = 1;
-    private static final int HEADER_BYTES = 30;
+    private static final byte FENCED = 1;
+    private static final byte ACKNOWLEDGED = 2;
+    private static final int HEADER_BYTES = 32;
+    private static final int MEMBER_BYTES = Short.BYTES + Wire.ATTRIBUTES_BYTES;
+    private static final int SHORTEST_ZONE_BYTES = 1;
+    private static final int SHARD_BYTES = 2 * Short.BYTES + Byte.BYTES;
     private static final int NOBODY_ON_THE_WIRE = 0xFFFF;
 
     static byte[] encode(Assignment assignment) {
-        int shards = assignment.shardCount().value();
-        List<byte[]> zones = new ArrayList<>();
-        int size = HEADER_BYTES + 2;
-        for (Member member : assignment.members()) {
-            byte[] zone = member.zone().getBytes(StandardCharsets.UTF_8);
-            zones.add(zone);
-            size += 5 + zone.length;
-        }
-        for (int shard = 0; shard < shards; shard++) {
-            size += 5 + 2 * assignment.standbys(shard).length;
-        }
+        ShardCount shardCount = assignment.shardCount();
+        List<Member> members = assignment.members();
+        List<byte[]> zones = members.stream().map(Wire::zoneBytes).collect(Collectors.toList());
+        int size = HEADER_BYTES
+                + zones.stream().mapToInt(zone -> MEMBER_BYTES + zone.length).sum()
+                + shardCount.shards().map(shard -> SHARD_BYTES + Short.BYTES * assignment.standbys(shard).length).sum();
         ByteBuffer out = ByteBuffer.allocate(size);
         out.putInt(MAGIC);
         out.put(FORMAT_VERSION);
-        out.put((byte) (assignment.handover().ordinal() + 1));
+        out.put(assignment.handover() == Handover.FENCED ? FENCED : ACKNOWLEDGED);
         out.putInt((int) assignment.leaseMillis());
         out.putLong(assignment.epoch().term());
         out.putLong(assignment.epoch().version());
-        out.putInt(shards);
-        out.putShort((short) assignment.members().size());
-        for (int i = 0; i < zones.size(); i++) {
-            Member member = assignment.members().get(i);
-            out.putShort((short) member.id()).putShort((short) member.weight()).put((byte) zones.get(i).length)
-                    .put(zones.get(i));
+        out.putInt(shardCount.value());
+        out.putShort((short) members.size());
+        for (int i = 0; i < members.size(); i++) {
+            out.putShort((short) members.get(i).id());
+            Wire.putAttributes(out, members.get(i), zones.get(i));
         }
-        for (int shard = 0; shard < shards; shard++) {
-            out.putShort(node(assignment.owner(shard).orElse(Assignment.NOBODY)));
-            out.putShort(node(assignment.releasing(shard).orElse(Assignment.NOBODY)));
+        shardCount.shards().forEach(shard -> {
+            out.putShort(toWire(assignment.owner(shard).orElse(Assignment.NOBODY)));
+            out.putShort(toWire(assignment.releasing(shard).orElse(Assignment.NOBODY)));
             int[] standbys = assignment.standbys(shard);
             out.put((byte) standbys.length);
             for (int standby : standbys) {
-                out.putShort(node(standby));
+                out.putShort(toWire(standby));
             }
-        }
+        });
         return out.array();
     }
 
@@ -108,35 +106,14 @@ class AssignmentCodec {
             if (format != FORMAT_VERSION) {
                 throw new IllegalArgumentException("assignment format " + format + " is not supported");
             }
-            int handoverCode = in.get() & 0xFF;
-            if (handoverCode < 1 || handoverCode > Handover.values().length) {
-                throw new IllegalArgumentException("handover " + handoverCode + " is not known");
-            }
-            long leaseMillis = in.getInt() & 0xFFFF_FFFFL;
+            Handover handover = readHandover(in);
+            long leaseMillis = Integer.toUnsignedLong(in.getInt());
             Epoch epoch = Epoch.of(in.getLong(), in.getLong());
-            ShardCount count = ShardCount.of(in.getInt());
-            Assignment.Builder builder = Assignment.builder(epoch, count)
-                    .handover(Handover.values()[handoverCode - 1], leaseMillis)
+            ShardCount shardCount = ShardCount.of(in.getInt());
+            Assignment.Builder builder = Assignment.builder(epoch, shardCount)
+                    .handover(handover, leaseMillis)
                     .members(readMembers(in));
-            for (int shard = 0; shard < count.value(); shard++) {
-                int owner = in.getShort() & 0xFFFF;
-                int releasing = in.getShort() & 0xFFFF;
-                int standbyCount = in.get() & 0xFF;
-                if (owner != NOBODY_ON_THE_WIRE) {
-                    builder.owner(shard, owner);
-                }
-                if (releasing != NOBODY_ON_THE_WIRE) {
-                    builder.releasing(shard, releasing);
-                }
-                if (standbyCount > Assignment.MAX_STANDBYS) {
-                    throw new IllegalArgumentException("shard " + shard + " claims " + standbyCount + " standbys");
-                }
-                int[] standbys = new int[standbyCount];
-                for (int i = 0; i < standbyCount; i++) {
-                    standbys[i] = in.getShort() & 0xFFFF;
-                }
-                builder.standbys(shard, standbys);
-            }
+            shardCount.shards().forEach(shard -> readShard(in, shard, builder));
             if (in.hasRemaining()) {
                 throw new IllegalArgumentException(in.remaining() + " bytes after the last shard");
             }
@@ -146,31 +123,51 @@ class AssignmentCodec {
         }
     }
 
+    private static Handover readHandover(ByteBuffer in) {
+        int code = Wire.unsignedByte(in);
+        switch (code) {
+            case FENCED:
+                return Handover.FENCED;
+            case ACKNOWLEDGED:
+                return Handover.ACKNOWLEDGED;
+            default:
+                throw new IllegalArgumentException("handover " + code + " is not known");
+        }
+    }
+
     private static List<Member> readMembers(ByteBuffer in) {
-        int count = in.getShort() & 0xFFFF;
-        if (count > Assignment.MAX_NODE_ID + 1 || count * 6 > in.remaining()) {
+        int count = Wire.unsignedShort(in);
+        if (count > Assignment.MAX_NODE_ID + 1 || count * (MEMBER_BYTES + SHORTEST_ZONE_BYTES) > in.remaining()) {
             throw new IllegalArgumentException("assignment claims " + count + " members");
         }
         List<Member> members = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            int id = in.getShort() & 0xFFFF;
-            int weight = in.getShort() & 0xFFFF;
-            byte[] zone = new byte[in.get() & 0xFF];
-            in.get(zone);
-            members.add(Member.of(id, weight, utf8(zone)));
+            members.add(Wire.readMember(in, Wire.unsignedShort(in)));
         }
         return members;
     }
 
-    private static String utf8(byte[] bytes) {
-        try {
-            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException malformed) {
-            throw new IllegalArgumentException("a zone is not valid UTF-8", malformed);
+    private static void readShard(ByteBuffer in, int shard, Assignment.Builder builder) {
+        int owner = Wire.unsignedShort(in);
+        int releasing = Wire.unsignedShort(in);
+        int standbyCount = Wire.unsignedByte(in);
+        if (owner != NOBODY_ON_THE_WIRE) {
+            builder.owner(shard, owner);
         }
+        if (releasing != NOBODY_ON_THE_WIRE) {
+            builder.releasing(shard, releasing);
+        }
+        if (standbyCount > Assignment.MAX_STANDBYS) {
+            throw new IllegalArgumentException("shard " + shard + " claims " + standbyCount + " standbys");
+        }
+        int[] standbys = new int[standbyCount];
+        for (int i = 0; i < standbyCount; i++) {
+            standbys[i] = Wire.unsignedShort(in);
+        }
+        builder.standbys(shard, standbys);
     }
 
-    private static short node(int node) {
-        return (short) (node == Assignment.NOBODY ? NOBODY_ON_THE_WIRE : node);
+    private static short toWire(int nodeId) {
+        return (short) (nodeId == Assignment.NOBODY ? NOBODY_ON_THE_WIRE : nodeId);
     }
 }

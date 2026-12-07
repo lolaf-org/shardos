@@ -50,8 +50,8 @@ final class SimInvariants {
     }
 
     private final boolean exclusiveOwnership;
-    private final Map<Epoch, Assignment> seen = new HashMap<>();
-    private final Map<String, Epoch> latest = new HashMap<>();
+    private final Map<Epoch, Assignment> seen;
+    private final Map<String, Epoch> latest;
 
     /**
      * @param exclusiveOwnership whether no shard may have two owners at any instant: true for an acknowledged handover,
@@ -59,6 +59,8 @@ final class SimInvariants {
      */
     SimInvariants(boolean exclusiveOwnership) {
         this.exclusiveOwnership = exclusiveOwnership;
+        this.seen = new HashMap<>();
+        this.latest = new HashMap<>();
     }
 
     void check(List<View> views) {

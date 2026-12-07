@@ -32,8 +32,6 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -41,6 +39,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.lolaf.shardos.api.Node;
 import org.lolaf.shardos.api.RequestHandler;
 import org.lolaf.shardos.api.Transport;
+import org.lolaf.shardos.impl.DaemonThreads;
 
 /**
  * Shardos over HTTP, on the JDK's own server and client: {@code POST /shardos} with the signed bytes as the body.
@@ -55,10 +54,10 @@ public final class JdkHttpTransport implements Transport {
     static final String PATH = "/shardos";
 
     private final String bindHost;
-    private final int port;
-    private final Map<Integer, Integer> ports;
+    private final int defaultPort;
+    private final Map<Integer, Integer> portOverrides;
     private final Duration requestTimeout;
-    private final int maxBodyBytes;
+    private final int maxRequestBytes;
     private final int maxAnswerBytes;
     private final ExecutorService clientThreads;
     private final HttpClient client;
@@ -67,13 +66,13 @@ public final class JdkHttpTransport implements Transport {
 
     private JdkHttpTransport(Builder builder) {
         this.bindHost = builder.bindHost;
-        this.port = builder.port;
-        this.ports = Map.copyOf(builder.ports);
+        this.defaultPort = builder.defaultPort;
+        this.portOverrides = Map.copyOf(builder.portOverrides);
         this.requestTimeout = builder.requestTimeout;
-        this.maxBodyBytes = builder.maxBodyBytes;
+        this.maxRequestBytes = builder.maxRequestBytes;
         this.maxAnswerBytes = builder.maxAnswerBytes;
         // The client's own default threads outlive close(): Java 11's HttpClient cannot be closed.
-        this.clientThreads = Executors.newCachedThreadPool(daemonThreads("shardos-http-client-"));
+        this.clientThreads = Executors.newCachedThreadPool(DaemonThreads.numbered("shardos-http-client-"));
         this.client = HttpClient.newBuilder()
                 .connectTimeout(builder.connectTimeout)
                 .executor(clientThreads)
@@ -91,10 +90,10 @@ public final class JdkHttpTransport implements Transport {
         }
         try {
             server = HttpServer.create(new InetSocketAddress(bindHost, portOf(self.id())), 0);
-        } catch (IOException e) {
-            throw new UncheckedIOException("cannot listen on " + bindHost + ":" + portOf(self.id()), e);
+        } catch (IOException unbindable) {
+            throw new UncheckedIOException("cannot listen on " + bindHost + ":" + portOf(self.id()), unbindable);
         }
-        serverThreads = Executors.newFixedThreadPool(2, daemonThreads("shardos-http-" + self.id() + "-"));
+        serverThreads = Executors.newFixedThreadPool(2, DaemonThreads.numbered("shardos-http-" + self.id() + "-"));
         server.setExecutor(serverThreads);
         server.createContext(PATH, exchange -> serve(exchange, handler));
         server.start();
@@ -117,8 +116,8 @@ public final class JdkHttpTransport implements Transport {
         try {
             String host = to.host().orElseThrow(() -> new IllegalArgumentException("node " + to.id() + " has no host"));
             uri = new URI("http", null, host, portOf(to.id()), PATH, null, null);
-        } catch (URISyntaxException | IllegalArgumentException e) {
-            return CompletableFuture.failedFuture(e);
+        } catch (URISyntaxException | IllegalArgumentException unreachable) {
+            return CompletableFuture.failedFuture(unreachable);
         }
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(requestTimeout)
@@ -135,8 +134,8 @@ public final class JdkHttpTransport implements Transport {
                     throw new IllegalStateException("node " + to.id() + " answered more than " + maxAnswerBytes + " bytes");
                 }
                 return answer;
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+            } catch (IOException unreadable) {
+                throw new UncheckedIOException(unreadable);
             }
         });
     }
@@ -151,17 +150,8 @@ public final class JdkHttpTransport implements Transport {
         clientThreads.shutdownNow();
     }
 
-    private static ThreadFactory daemonThreads(String prefix) {
-        AtomicInteger count = new AtomicInteger();
-        return runnable -> {
-            Thread thread = new Thread(runnable, prefix + count.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        };
-    }
-
     private int portOf(int nodeId) {
-        return ports.getOrDefault(nodeId, port);
+        return portOverrides.getOrDefault(nodeId, defaultPort);
     }
 
     private void serve(HttpExchange exchange, RequestHandler handler) throws IOException {
@@ -170,7 +160,7 @@ public final class JdkHttpTransport implements Transport {
                 exchange.sendResponseHeaders(405, -1);
                 return;
             }
-            byte[] body = readBounded(exchange.getRequestBody());
+            byte[] body = readBounded(exchange.getRequestBody(), maxRequestBytes);
             if (body == null) {
                 exchange.sendResponseHeaders(413, -1);
                 return;
@@ -187,13 +177,9 @@ public final class JdkHttpTransport implements Transport {
     }
 
     /**
-     * The body, or null once it passes the limit: a request is signed only after it is read, so its size is the one
+     * The body, or null once it passes the limit: a body is verified only after it is read, so its size is the one
      * thing an unauthenticated sender controls.
      */
-    private byte[] readBounded(InputStream in) throws IOException {
-        return readBounded(in, maxBodyBytes);
-    }
-
     private static byte[] readBounded(InputStream in, int limit) throws IOException {
         try (in) {
             byte[] body = in.readNBytes(limit + 1);
@@ -203,22 +189,29 @@ public final class JdkHttpTransport implements Transport {
 
     public static final class Builder {
 
-        private String bindHost = "0.0.0.0";
-        private int port = 7421;
-        private final Map<Integer, Integer> ports = new HashMap<>();
-        private Duration requestTimeout = Duration.ofSeconds(5);
-        private Duration connectTimeout = Duration.ofSeconds(2);
-        private int maxBodyBytes = 64 * 1024;
-        private int maxAnswerBytes = 16 * 1024 * 1024;
+        private String bindHost;
+        private int defaultPort;
+        private final Map<Integer, Integer> portOverrides;
+        private Duration requestTimeout;
+        private Duration connectTimeout;
+        private int maxRequestBytes;
+        private int maxAnswerBytes;
 
         private Builder() {
+            this.bindHost = "0.0.0.0";
+            this.defaultPort = 7421;
+            this.portOverrides = new HashMap<>();
+            this.requestTimeout = Duration.ofSeconds(5);
+            this.connectTimeout = Duration.ofSeconds(2);
+            this.maxRequestBytes = 64 * 1024;
+            this.maxAnswerBytes = 16 * 1024 * 1024;
         }
 
         /**
          * The port every node listens on, 7421 by default, one above primos' default election port.
          */
         public Builder port(int port) {
-            this.port = requirePort(port);
+            this.defaultPort = requirePort(port);
             return this;
         }
 
@@ -226,7 +219,7 @@ public final class JdkHttpTransport implements Transport {
          * A different port for one node, for nodes that share a host.
          */
         public Builder port(int nodeId, int port) {
-            ports.put(nodeId, requirePort(port));
+            portOverrides.put(nodeId, requirePort(port));
             return this;
         }
 
@@ -249,11 +242,8 @@ public final class JdkHttpTransport implements Transport {
          * The largest request body accepted, 64 KiB by default: requests are small, and only answers carry an
          * assignment.
          */
-        public Builder maxBodyBytes(int maxBodyBytes) {
-            if (maxBodyBytes < 1) {
-                throw new IllegalArgumentException("maxBodyBytes must be positive, but was " + maxBodyBytes);
-            }
-            this.maxBodyBytes = maxBodyBytes;
+        public Builder maxRequestBytes(int maxRequestBytes) {
+            this.maxRequestBytes = requirePositive(maxRequestBytes, "maxRequestBytes");
             return this;
         }
 
@@ -262,10 +252,7 @@ public final class JdkHttpTransport implements Transport {
          * standbys each is about 2.3 MB), and read in full before its signature can be checked, so it is bounded.
          */
         public Builder maxAnswerBytes(int maxAnswerBytes) {
-            if (maxAnswerBytes < 1) {
-                throw new IllegalArgumentException("maxAnswerBytes must be positive, but was " + maxAnswerBytes);
-            }
-            this.maxAnswerBytes = maxAnswerBytes;
+            this.maxAnswerBytes = requirePositive(maxAnswerBytes, "maxAnswerBytes");
             return this;
         }
 
@@ -278,6 +265,13 @@ public final class JdkHttpTransport implements Transport {
                 throw new IllegalArgumentException("port must be 0 to 65535, but was " + port);
             }
             return port;
+        }
+
+        private static int requirePositive(int bytes, String name) {
+            if (bytes < 1) {
+                throw new IllegalArgumentException(name + " must be positive, but was " + bytes);
+            }
+            return bytes;
         }
 
         private static Duration requirePositive(Duration duration, String name) {

@@ -17,7 +17,6 @@ package org.lolaf.shardos.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
@@ -31,6 +30,7 @@ class SimulationTest {
 
     private static final long SECOND = 1_000;
     private static final long GRACE = 30 * SECOND;
+    private static final long PROBE = SimElection.PROBE_TIMEOUT_MILLIS;
 
     @Test
     void a_cluster_converges_after_its_first_election_despite_loss() {
@@ -64,7 +64,7 @@ class SimulationTest {
 
     @Test
     void a_late_announcement_from_a_replaced_leader_is_never_applied() {
-        SimCluster cluster = settled(9, 4);
+        SimCluster cluster = SimCluster.of(9, 4).settle();
         cluster.election.hold(3);
         cluster.stop(4);
         cluster.time.run(SECOND);
@@ -88,7 +88,7 @@ class SimulationTest {
 
     @Test
     void a_clean_stop_moves_its_shards_at_once() {
-        SimCluster cluster = settled(3, 3);
+        SimCluster cluster = SimCluster.of(3, 3).settle();
 
         cluster.stop(3);
 
@@ -97,18 +97,18 @@ class SimulationTest {
 
     @Test
     void a_crash_moves_its_shards_only_after_the_grace_period() {
-        SimCluster cluster = settled(4, 3);
+        SimCluster cluster = SimCluster.of(4, 3).settle();
 
         cluster.crash(3);
 
-        assertThat(cluster.time.runUntil(cluster::converged, PROBE() + GRACE - SECOND))
+        assertThat(cluster.time.runUntil(cluster::converged, PROBE + GRACE - SECOND))
                 .as("unreachable after the probe timeout, but not yet gone").isFalse();
         assertThat(cluster.time.runUntil(cluster::converged, 3 * SECOND)).isTrue();
     }
 
     @Test
     void a_node_back_before_the_grace_period_keeps_its_shards() {
-        SimCluster cluster = settled(5, 3);
+        SimCluster cluster = SimCluster.of(5, 3).settle();
         Epoch before = cluster.node(1).epoch().get();
         int[] shardsOf3 = cluster.node(1).assignment().get().ownedBy(3);
 
@@ -123,7 +123,7 @@ class SimulationTest {
 
     @Test
     void a_flapping_node_restarts_its_grace_period() {
-        SimCluster cluster = settled(6, 3);
+        SimCluster cluster = SimCluster.of(6, 3).settle();
         Epoch before = cluster.node(1).epoch().get();
 
         cluster.crash(3);
@@ -140,7 +140,7 @@ class SimulationTest {
 
     @Test
     void a_node_that_comes_back_gets_its_share_again() {
-        SimCluster cluster = settled(7, 3);
+        SimCluster cluster = SimCluster.of(7, 3).settle();
         cluster.stop(3);
         cluster.time.runUntil(cluster::converged, SECOND);
 
@@ -152,7 +152,7 @@ class SimulationTest {
 
     @Test
     void a_new_leader_leaves_out_a_node_it_saw_leave_before_it_led() {
-        SimCluster cluster = settled(8, 3);
+        SimCluster cluster = SimCluster.of(8, 3).settle();
         cluster.stop(3);
         cluster.time.runUntil(cluster::converged, SECOND);
 
@@ -165,55 +165,22 @@ class SimulationTest {
     // ------------------------------------------------------------------ chaos
 
     @Test
-    void any_mix_of_crashes_stops_restarts_and_partitions_converges_once_it_stops() {
+    void any_mix_of_crashes_stops_restarts_pauses_and_partitions_converges_once_it_stops() {
         for (long seed = 1; seed <= 40; seed++) {
             SimCluster cluster = SimCluster.of(seed, 5).start();
             cluster.network.loss(0.05);
             cluster.election.elect(1);
             Random random = new Random(seed);
             for (int step = 0; step < 40; step++) {
-                disturb(cluster, random);
+                cluster.disturb(random);
                 cluster.time.run(SECOND + random.nextInt(3_000));
             }
+            cluster.resumeAll();
             cluster.network.heal();
             cluster.network.loss(0);
             cluster.ids().forEach(cluster::restart);
 
             assertThat(cluster.time.runUntil(cluster::converged, 2 * GRACE)).as("seed %s", seed).isTrue();
-        }
-    }
-
-    private static void disturb(SimCluster cluster, Random random) {
-        List<Integer> up = new ArrayList<>();
-        List<Integer> down = new ArrayList<>();
-        cluster.ids().forEach(id -> (cluster.isRunning(id) ? up : down).add(id));
-        int id = cluster.ids().get(random.nextInt(cluster.ids().size()));
-        switch (random.nextInt(6)) {
-            case 0:
-                if (up.size() > 2) {
-                    cluster.crash(up.get(random.nextInt(up.size())));
-                }
-                break;
-            case 1:
-                if (up.size() > 2) {
-                    cluster.stop(up.get(random.nextInt(up.size())));
-                }
-                break;
-            case 2:
-                if (!down.isEmpty()) {
-                    cluster.restart(down.get(random.nextInt(down.size())));
-                }
-                break;
-            case 3:
-                cluster.network.sever(id, cluster.ids().get(random.nextInt(cluster.ids().size())));
-                break;
-            case 4:
-                // A new term while the old leader is still up and serving: it hears it lost only after a delay.
-                cluster.election.elect(up.get(random.nextInt(up.size())));
-                break;
-            default:
-                cluster.network.heal();
-                break;
         }
     }
 
@@ -227,16 +194,5 @@ class SimulationTest {
         cluster.crash(4);
         cluster.time.run(GRACE + 5 * SECOND);
         return cluster.trace();
-    }
-
-    private static SimCluster settled(long seed, int size) {
-        SimCluster cluster = SimCluster.of(seed, size).start();
-        cluster.election.elect(1);
-        assertThat(cluster.time.runUntil(cluster::converged, 5 * SECOND)).isTrue();
-        return cluster;
-    }
-
-    private static long PROBE() {
-        return SimElection.PROBE_TIMEOUT_MILLIS;
     }
 }

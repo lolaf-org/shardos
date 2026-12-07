@@ -16,6 +16,7 @@
 package org.lolaf.shardos.api;
 
 import java.nio.charset.StandardCharsets;
+import java.util.stream.IntStream;
 
 import lombok.Value;
 
@@ -56,6 +57,13 @@ public class ShardCount {
      */
     public int shardOf(String key) {
         return shardOf(key.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Every shard, in ascending order.
+     */
+    public IntStream shards() {
+        return IntStream.range(0, value);
     }
 
     /**

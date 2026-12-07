@@ -57,9 +57,9 @@ class PrimosCoordinatorTest {
                 .witness(Peer.witness(9, "referee", 7420))
                 .build());
 
-        assertThat(PrimosCoordinator.on(node).members())
+        assertThat(PrimosCoordinator.on(node).nodes())
                 .containsExactly(Node.self(1), Node.remote(2, "node-b"), Node.remote(3, "10.0.0.3"));
-        assertThat(PrimosCoordinator.on(node).members().get(0).host()).as("this node has none").isEmpty();
+        assertThat(PrimosCoordinator.on(node).nodes().get(0).host()).as("this node has none").isEmpty();
     }
 
     @Test
@@ -82,7 +82,7 @@ class PrimosCoordinatorTest {
 
     @Test
     void a_departure_and_a_silence_are_reported_apart_and_the_witness_never() {
-        PrimosCoordinator.Adapter adapter = new PrimosCoordinator.Adapter(recorder());
+        PrimosCoordinator.PrimosEvents adapter = new PrimosCoordinator.PrimosEvents(recorder());
         Peer peer = Peer.application(2, "node-b", 7420);
 
         adapter.onPeerDown(peer, PeerDownReason.LEFT);

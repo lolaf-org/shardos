@@ -25,8 +25,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 
 import org.lolaf.primos.ClusterConfig;
 import org.lolaf.primos.Peer;
@@ -58,11 +56,13 @@ public final class QuickstartExample {
     private static final List<String> KEYS = List.of("order-1", "order-2", "order-3", "order-4", "order-5");
 
     private final Path stores;
-    private final Map<Integer, PrimosNode> primos = new TreeMap<>();
-    private final Map<Integer, Shardos> shardos = new TreeMap<>();
+    private final Map<Integer, PrimosNode> primos;
+    private final Map<Integer, Shardos> shardos;
 
     private QuickstartExample(Path stores) {
         this.stores = stores;
+        this.primos = new TreeMap<>();
+        this.shardos = new TreeMap<>();
     }
 
     public static void main(String[] args) throws IOException {
@@ -78,12 +78,12 @@ public final class QuickstartExample {
         for (int id = 1; id <= NODES; id++) {
             startNode(id);
         }
-        await("every shard has an owner", () -> agreed() && ownedTogether() == SHARDS.value());
+        LocalCluster.await("every shard has an owner", () -> agreed() && ownedTogether() == SHARDS.value());
         printOwnership();
 
         System.out.println("\nnode 3 leaves");
         stopNode(3);
-        await("nodes 1 and 2 own every shard", () -> agreed() && ownedTogether() == SHARDS.value());
+        LocalCluster.await("nodes 1 and 2 own every shard", () -> agreed() && ownedTogether() == SHARDS.value());
         printOwnership();
     }
 
@@ -152,20 +152,5 @@ public final class QuickstartExample {
 
     private int ownedTogether() {
         return shardos.values().stream().mapToInt(node -> node.ownedShards().length).sum();
-    }
-
-    private static void await(String what, BooleanSupplier done) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (!done.getAsBoolean()) {
-            if (System.nanoTime() > deadline) {
-                throw new IllegalStateException("gave up waiting until " + what);
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("interrupted waiting until " + what, e);
-            }
-        }
     }
 }

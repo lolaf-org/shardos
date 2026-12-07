@@ -18,8 +18,6 @@ package org.lolaf.shardos.impl;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,32 +46,28 @@ public final class AffinityPlacement implements Placement {
     public Assignment place(Epoch epoch, ShardCount shardCount, Collection<Member> members,
                             Optional<Assignment> previous) {
         List<Member> eligible = eligible(members);
-        int shards = shardCount.value();
         int[] previousOwners = previousOwners(shardCount, previous);
         Set<String> zones = eligible.stream().map(Member::zone).collect(Collectors.toSet());
 
         Map<String, List<Integer>> byZone = new TreeMap<>();
         List<Integer> anywhere = new ArrayList<>();
-        for (int shard = 0; shard < shards; shard++) {
+        shardCount.shards().forEach(shard -> {
             String zone = preferredZone.apply(shard);
             if (zone != null && zones.contains(zone)) {
-                byZone.computeIfAbsent(zone, z -> new ArrayList<>()).add(shard);
+                byZone.computeIfAbsent(zone, absent -> new ArrayList<>()).add(shard);
             } else {
                 anywhere.add(shard);
             }
-        }
+        });
 
-        int[] owners = new int[shards];
+        int[] owners = new int[shardCount.value()];
         Arrays.fill(owners, Assignment.NOBODY);
         byZone.forEach((zone, group) -> allocate(group, inZone(eligible, zone), previousOwners, owners));
         allocate(anywhere, eligible, previousOwners, owners);
 
         Assignment.Builder builder = Assignment.builder(epoch, shardCount);
-        for (int shard = 0; shard < shards; shard++) {
-            if (owners[shard] != Assignment.NOBODY) {
-                builder.owner(shard, owners[shard]);
-            }
-        }
+        shardCount.shards().filter(shard -> owners[shard] != Assignment.NOBODY)
+                .forEach(shard -> builder.owner(shard, owners[shard]));
         return builder.build();
     }
 
@@ -112,33 +106,24 @@ public final class AffinityPlacement implements Placement {
 
     /**
      * The members that may hold shards, sorted by id so that the order they were given in never matters.
+     *
+     * @throws IllegalArgumentException when a member is listed twice
      */
     static List<Member> eligible(Collection<Member> members) {
-        Set<Integer> seen = new HashSet<>();
-        for (Member member : members) {
-            if (!seen.add(member.id())) {
-                throw new IllegalArgumentException("member " + member.id() + " is listed twice");
-            }
-        }
-        return members.stream()
+        return Member.byId(members).values().stream()
                 .filter(member -> member.weight() > 0)
-                .sorted(Comparator.comparingInt(Member::id))
                 .collect(Collectors.toList());
     }
 
     static int[] previousOwners(ShardCount shardCount, Optional<Assignment> previous) {
-        int[] owners = new int[shardCount.value()];
-        Arrays.fill(owners, Assignment.NOBODY);
-        previous.ifPresent(assignment -> {
-            if (!assignment.shardCount().equals(shardCount)) {
-                throw new IllegalArgumentException("the previous assignment has " + assignment.shardCount().value()
-                        + " shards, not " + shardCount.value() + "; the shard count never changes");
-            }
-            for (int shard = 0; shard < owners.length; shard++) {
-                owners[shard] = assignment.owner(shard).orElse(Assignment.NOBODY);
-            }
+        previous.map(Assignment::shardCount).filter(count -> !count.equals(shardCount)).ifPresent(count -> {
+            throw new IllegalArgumentException("the previous assignment has " + count.value() + " shards, not "
+                    + shardCount.value() + "; the shard count never changes");
         });
-        return owners;
+        return shardCount.shards()
+                .map(shard -> previous.map(assignment -> assignment.owner(shard).orElse(Assignment.NOBODY))
+                        .orElse(Assignment.NOBODY))
+                .toArray();
     }
 
     private static List<Member> inZone(List<Member> members, String zone) {

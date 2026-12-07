@@ -40,67 +40,71 @@ import org.lolaf.shardos.api.Node;
  */
 public final class PrimosCoordinator implements Coordinator {
 
-    private final PrimosNode node;
+    private final PrimosNode primos;
 
-    private PrimosCoordinator(PrimosNode node) {
-        this.node = Objects.requireNonNull(node, "node");
+    private PrimosCoordinator(PrimosNode primos) {
+        this.primos = Objects.requireNonNull(primos, "primos");
     }
 
-    public static PrimosCoordinator on(PrimosNode node) {
-        return new PrimosCoordinator(node);
+    public static PrimosCoordinator on(PrimosNode primos) {
+        return new PrimosCoordinator(primos);
     }
 
     @Override
     public int selfId() {
-        return node.config().nodeId();
+        return primos.config().nodeId();
     }
 
     /**
      * Each peer with the host it was configured with in primos.
      */
     @Override
-    public List<Node> members() {
-        List<Node> members = new ArrayList<>();
-        members.add(Node.self(selfId()));
-        for (Peer peer : node.config().peers()) {
+    public List<Node> nodes() {
+        List<Node> nodes = new ArrayList<>();
+        nodes.add(Node.self(selfId()));
+        for (Peer peer : primos.config().peers()) {
             if (!peer.isWitness()) {
-                members.add(Node.remote(peer.id(), peer.host()));
+                nodes.add(toNode(peer));
             }
         }
-        return members;
+        return nodes;
     }
 
     @Override
     public Optional<Epoch> publish() {
-        return node.publishChange().map(published -> Epoch.of(published.term(), published.version()));
+        return primos.publishChange().map(published -> Epoch.of(published.term(), published.version()));
     }
 
     @Override
     public OptionalLong leadershipConfirmedNanos() {
-        return node.leadershipConfirmedNanos();
+        return primos.leadershipConfirmedNanos();
     }
 
     @Override
     public void listen(CoordinatorListener listener) {
-        node.addListener(new Adapter(listener));
+        primos.addListener(new PrimosEvents(listener));
     }
 
     static Node toNode(Leader leader) {
         if (leader.isSelf()) {
             return Node.self(leader.id());
         }
-        return leader.peer().map(peer -> Node.remote(peer.id(), peer.host()))
+        return leader.peer().map(PrimosCoordinator::toNode)
                 .orElseThrow(() -> new IllegalStateException("leader " + leader.id() + " is not a configured peer"));
+    }
+
+    private static Node toNode(Peer peer) {
+        return Node.remote(peer.id(), peer.host());
     }
 
     /**
      * primos' events in shardos' terms.
      */
-    static final class Adapter implements PrimosListener {
+    static final class PrimosEvents implements PrimosListener {
 
         private final CoordinatorListener listener;
 
-        Adapter(CoordinatorListener listener) {
+        PrimosEvents(CoordinatorListener listener) {
             this.listener = listener;
         }
 

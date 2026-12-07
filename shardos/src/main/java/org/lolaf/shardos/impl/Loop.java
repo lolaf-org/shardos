@@ -15,11 +15,6 @@
  */
 package org.lolaf.shardos.impl;
 
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-
 /**
  * The one thread a node's state changes on. An interface so the simulation can run every node on a virtual clock and
  * production on a real one, through the same code.
@@ -41,51 +36,4 @@ interface Loop {
      * Monotonic, on {@link System#nanoTime()}'s base, as the coordinator's leadership confirmation is.
      */
     long nowNanos();
-
-    static Loop thread(String name) {
-        Thread[] loopThread = new Thread[1];
-        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, name);
-            thread.setDaemon(true);
-            loopThread[0] = thread;
-            return thread;
-        });
-        return new Loop() {
-            @Override
-            public void execute(Runnable task) {
-                try {
-                    executor.execute(task);
-                } catch (RejectedExecutionException stopped) {
-                    // Stopped: see the interface.
-                }
-            }
-
-            @Override
-            public void schedule(Runnable task, long delayMillis) {
-                try {
-                    executor.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
-                } catch (RejectedExecutionException stopped) {
-                    // Stopped: see the interface.
-                }
-            }
-
-            @Override
-            public void shutdown() {
-                executor.shutdownNow();
-                if (Thread.currentThread() == loopThread[0]) {
-                    return;
-                }
-                try {
-                    executor.awaitTermination(1, TimeUnit.MINUTES);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-
-            @Override
-            public long nowNanos() {
-                return System.nanoTime();
-            }
-        };
-    }
 }
