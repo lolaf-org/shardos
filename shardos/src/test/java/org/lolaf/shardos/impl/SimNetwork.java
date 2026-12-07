@@ -35,14 +35,18 @@ final class SimNetwork {
     static final long TIMEOUT_MILLIS = 1_000;
 
     private final SimTime time;
-    private final Map<Integer, RequestHandler> listening = new HashMap<>();
-    private final Set<String> severed = new HashSet<>();
-    private final Set<Integer> deaf = new HashSet<>();
+    private final Map<Integer, RequestHandler> listening;
+    private final Set<String> severed;
+    private final Set<Integer> deaf;
     private double loss;
-    private long maxDelayMillis = 20;
+    private long maxDelayMillis;
 
     SimNetwork(SimTime time) {
         this.time = time;
+        this.listening = new HashMap<>();
+        this.severed = new HashSet<>();
+        this.deaf = new HashSet<>();
+        this.maxDelayMillis = 20;
     }
 
     void loss(double probability) {

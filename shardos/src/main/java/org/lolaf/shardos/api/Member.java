@@ -16,7 +16,10 @@
 package org.lolaf.shardos.api;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.Objects;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 import lombok.Value;
 
@@ -49,9 +52,7 @@ public class Member {
     String zone;
 
     private Member(int id, int weight, String zone) {
-        if (id < 0 || id > Assignment.MAX_NODE_ID) {
-            throw new IllegalArgumentException("member id must be 0 to " + Assignment.MAX_NODE_ID + ", but was " + id);
-        }
+        this.id = Node.requireId(id);
         if (weight < 0 || weight > MAX_WEIGHT) {
             throw new IllegalArgumentException("weight must be 0 to " + MAX_WEIGHT + ", but member " + id + " has "
                     + weight);
@@ -61,7 +62,6 @@ public class Member {
             throw new IllegalArgumentException("zone must be 1 to " + MAX_ZONE_BYTES + " bytes of UTF-8, but member " + id
                     + " has " + zoneBytes);
         }
-        this.id = id;
         this.weight = weight;
         this.zone = zone;
     }
@@ -72,5 +72,18 @@ public class Member {
 
     public static Member of(int id) {
         return new Member(id, 1, DEFAULT_ZONE);
+    }
+
+    /**
+     * @throws IllegalArgumentException when a member is listed twice
+     */
+    public static SortedMap<Integer, Member> byId(Collection<Member> members) {
+        SortedMap<Integer, Member> byId = new TreeMap<>();
+        for (Member member : members) {
+            if (byId.putIfAbsent(member.id(), member) != null) {
+                throw new IllegalArgumentException("member " + member.id() + " is listed twice");
+            }
+        }
+        return byId;
     }
 }

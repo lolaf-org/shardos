@@ -18,6 +18,7 @@ package org.lolaf.shardos.impl;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import org.lolaf.shardos.api.Assignment;
 import org.lolaf.shardos.api.Node;
 
 /**
@@ -25,17 +26,25 @@ import org.lolaf.shardos.api.Node;
  */
 final class Succession {
 
+    private static final long NO_TERM = -1;
+
     private long newestTerm;
-    private long followedTerm = -1;
-    private int lastLeader = -1;
+    private long currentTerm;
+    private int lastLeader;
     private long lastLeaderTerm;
-    private long leaderLeftInTerm = -1;
+    private long leaderLeftInTerm;
+
+    Succession() {
+        this.currentTerm = NO_TERM;
+        this.lastLeader = Assignment.NOBODY;
+        this.leaderLeftInTerm = NO_TERM;
+    }
 
     /**
      * False for a leadership reported out of order, after a newer one: it is history, and acting on it would chase a
      * node that no longer leads.
      */
-    boolean isNewest(long term) {
+    boolean acceptIfNewest(long term) {
         if (term < newestTerm) {
             return false;
         }
@@ -43,8 +52,8 @@ final class Succession {
         return true;
     }
 
-    boolean isFollowed(long term) {
-        return term == followedTerm;
+    boolean isCurrent(long term) {
+        return term == currentTerm;
     }
 
     /**
@@ -52,8 +61,8 @@ final class Succession {
      * before. Only that one can be trusted gone: it cannot rejoin that term, while a node that left earlier may have
      * restarted under a leadership this node never heard of.
      */
-    OptionalInt follow(Optional<Node> leader, long term) {
-        followedTerm = term;
+    OptionalInt advance(Optional<Node> leader, long term) {
+        currentTerm = term;
         OptionalInt previousLeaderLeft = leaderLeftInTerm == lastLeaderTerm && lastLeaderTerm + 1 == term
                 ? OptionalInt.of(lastLeader) : OptionalInt.empty();
         leader.ifPresent(node -> {
@@ -63,8 +72,8 @@ final class Succession {
         return previousLeaderLeft;
     }
 
-    void departed(int node) {
-        if (node == lastLeader) {
+    void departed(int nodeId) {
+        if (nodeId == lastLeader) {
             leaderLeftInTerm = lastLeaderTerm;
         }
     }

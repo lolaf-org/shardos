@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.lolaf.shardos.api.Epoch;
@@ -28,33 +29,34 @@ class ProtocolTest {
 
     @Test
     void every_kind_has_the_code_docs_protocol_md_gives_it() {
-        assertThat(Arrays.stream(Protocol.Kind.values()).map(kind -> kind.code() + " " + kind)).containsExactly(
-                "1 FETCH", "2 HELLO", "3 ASSIGNMENT", "4 NONE_YET", "5 NOT_LEADER", "6 SESSION", "7 REFUSED", "8 HELD",
-                "9 RENEW", "10 RENEWED", "11 STALE", "12 RELEASE", "13 RELEASED", "14 PENDING", "15 ANNOUNCE",
-                "16 ANNOUNCED");
+        assertThat(Arrays.stream(Protocol.RequestKind.values()).map(kind -> kind.code() + " " + kind)).containsExactly(
+                "1 FETCH", "2 HELLO", "8 HELD", "9 RENEW", "12 RELEASE", "15 ANNOUNCE");
+        assertThat(Arrays.stream(Protocol.AnswerKind.values()).map(kind -> kind.code() + " " + kind)).containsExactly(
+                "3 ASSIGNMENT", "4 NONE_YET", "5 NOT_LEADER", "6 SESSION", "7 REFUSED", "10 RENEWED", "11 STALE",
+                "13 RELEASED", "14 PENDING", "16 ANNOUNCED");
         assertThat(Protocol.VERSION).isEqualTo((byte) 1);
     }
 
     @Test
     void requests_read_back() {
         Protocol.Request fetch = Protocol.readRequest(Protocol.fetch(7));
-        assertThat(fetch.kind()).isEqualTo(Protocol.Kind.FETCH);
+        assertThat(fetch.kind()).isEqualTo(Protocol.RequestKind.FETCH);
         assertThat(fetch.sender()).isEqualTo(7);
-        assertThat(Protocol.readRequest(Protocol.held(8)).kind()).isEqualTo(Protocol.Kind.HELD);
+        assertThat(Protocol.readRequest(Protocol.held(8)).kind()).isEqualTo(Protocol.RequestKind.HELD);
 
         Protocol.Request hello = Protocol.readRequest(Protocol.hello(65_534, -1));
         assertThat(hello.sender()).isEqualTo(65_534);
         assertThat(hello.nonce()).isEqualTo(-1);
 
         Protocol.Request renew = Protocol.readRequest(Protocol.renew(3, 11, 12, Epoch.of(5, 6), Member.of(3, 7, "eu-west")));
-        assertThat(renew.kind()).isEqualTo(Protocol.Kind.RENEW);
+        assertThat(renew.kind()).isEqualTo(Protocol.RequestKind.RENEW);
         assertThat(renew.session()).isEqualTo(11);
         assertThat(renew.sequence()).isEqualTo(12);
         assertThat(renew.epoch()).isEqualTo(Epoch.of(5, 6));
         assertThat(renew.declared()).isEqualTo(Member.of(3, 7, "eu-west"));
 
         Protocol.Request announce = Protocol.readRequest(Protocol.announce(3, 11, 14, Member.of(3, 65_535, "zone-é")));
-        assertThat(announce.kind()).isEqualTo(Protocol.Kind.ANNOUNCE);
+        assertThat(announce.kind()).isEqualTo(Protocol.RequestKind.ANNOUNCE);
         assertThat(announce.session()).isEqualTo(11);
         assertThat(announce.sequence()).isEqualTo(14);
         assertThat(announce.declared()).as("the sender's own, in UTF-8").isEqualTo(Member.of(3, 65_535, "zone-é"));
@@ -68,24 +70,25 @@ class ProtocolTest {
     @Test
     void answers_read_back_with_what_identifies_their_request() {
         Protocol.Answer session = Protocol.readAnswer(Protocol.session(11, 22));
-        assertThat(session.kind()).isEqualTo(Protocol.Kind.SESSION);
+        assertThat(session.kind()).isEqualTo(Protocol.AnswerKind.SESSION);
         assertThat(session.nonce()).isEqualTo(11);
         assertThat(session.session()).isEqualTo(22);
-        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.RENEWED, Protocol.Kind.PENDING}) {
+        for (Protocol.AnswerKind kind : List.of(Protocol.AnswerKind.RENEWED, Protocol.AnswerKind.PENDING)) {
             Protocol.Answer lease = Protocol.readAnswer(Protocol.lease(kind, 31, 32, 33));
             assertThat(lease.kind()).isEqualTo(kind);
             assertThat(lease.session()).isEqualTo(31);
             assertThat(lease.sequence()).isEqualTo(32);
             assertThat(lease.confirmedAgoNanos()).isEqualTo(33);
         }
-        for (Protocol.Kind kind : new Protocol.Kind[] {Protocol.Kind.STALE, Protocol.Kind.RELEASED, Protocol.Kind.ANNOUNCED}) {
+        for (Protocol.AnswerKind kind : List.of(Protocol.AnswerKind.STALE, Protocol.AnswerKind.RELEASED,
+                Protocol.AnswerKind.ANNOUNCED)) {
             Protocol.Answer echo = Protocol.readAnswer(Protocol.echo(kind, 31, 32));
             assertThat(echo.kind()).isEqualTo(kind);
             assertThat(echo.session()).isEqualTo(31);
             assertThat(echo.sequence()).isEqualTo(32);
         }
         assertThat(Protocol.readAnswer(Protocol.assignment(new byte[] {1, 2, 3})).payload()).containsExactly(1, 2, 3);
-        assertThat(Protocol.readAnswer(Protocol.bare(Protocol.Kind.NOT_LEADER)).kind()).isEqualTo(Protocol.Kind.NOT_LEADER);
+        assertThat(Protocol.readAnswer(Protocol.bare(Protocol.AnswerKind.NOT_LEADER)).kind()).isEqualTo(Protocol.AnswerKind.NOT_LEADER);
     }
 
     @Test
@@ -95,9 +98,9 @@ class ProtocolTest {
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 99, 0, 1})).hasMessageContaining("unknown");
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 2, 0, 1})).hasMessageContaining("truncated");
         assertThatThrownBy(() -> Protocol.readRequest(new byte[] {1, 1, 0, 1, 0})).hasMessageContaining("unexpected");
-        assertThatThrownBy(() -> Protocol.readRequest(Protocol.bare(Protocol.Kind.REFUSED)))
+        assertThatThrownBy(() -> Protocol.readRequest(Protocol.bare(Protocol.AnswerKind.REFUSED)))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> Protocol.readAnswer(Protocol.fetch(1))).hasMessageContaining("not an answer");
+        assertThatThrownBy(() -> Protocol.readAnswer(Protocol.fetch(1))).hasMessageContaining("unknown answer kind");
         byte[] release = Protocol.release(4, 21, 22, Epoch.of(5, 7), new int[] {1});
         release[37] = (byte) 0x7F;
         assertThatThrownBy(() -> Protocol.readRequest(release)).hasMessageContaining("claims");

@@ -22,43 +22,48 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 
 /**
  * Which members count as gone. Silence moves nothing until it has lasted the grace period: a paused node looks exactly
  * like a dead one, and moving its shards on every pause would reshuffle them for nothing. A node that flaps restarts
  * the wait.
  */
-@RequiredArgsConstructor
 final class Silences {
 
     private final Loop loop;
     @Getter
     private final Duration grace;
-    private final Set<Integer> gone = ConcurrentHashMap.newKeySet();
-    private final Map<Integer, Long> silentSince = new HashMap<>();
-    private long silences;
+    private final Set<Integer> gone;
+    private final Map<Integer, Long> silenceGeneration;
+    private long generation;
+
+    Silences(Loop loop, Duration grace) {
+        this.loop = loop;
+        this.grace = grace;
+        this.gone = ConcurrentHashMap.newKeySet();
+        this.silenceGeneration = new HashMap<>();
+    }
 
     /**
      * Callable from any thread.
      */
-    boolean isGone(int node) {
-        return gone.contains(node);
+    boolean isGone(int nodeId) {
+        return gone.contains(nodeId);
     }
 
     /**
      * @param onGone run once the silence has lasted the grace period
      */
-    void unreachable(int node, Runnable onGone) {
-        if (gone.contains(node)) {
+    void unreachable(int nodeId, Runnable onGone) {
+        if (gone.contains(nodeId)) {
             return;
         }
-        long silence = ++silences;
-        silentSince.put(node, silence);
+        long thisSilence = ++generation;
+        silenceGeneration.put(nodeId, thisSilence);
         loop.schedule(() -> {
-            if (Long.valueOf(silence).equals(silentSince.get(node))) {
-                silentSince.remove(node);
-                gone.add(node);
+            if (Long.valueOf(thisSilence).equals(silenceGeneration.get(nodeId))) {
+                silenceGeneration.remove(nodeId);
+                gone.add(nodeId);
                 onGone.run();
             }
         }, grace.toMillis());
@@ -67,16 +72,16 @@ final class Silences {
     /**
      * @return whether the node had been counted gone
      */
-    boolean reachable(int node) {
-        silentSince.remove(node);
-        return gone.remove(node);
+    boolean reachable(int nodeId) {
+        silenceGeneration.remove(nodeId);
+        return gone.remove(nodeId);
     }
 
     /**
      * @return whether the node was not already counted gone
      */
-    boolean departed(int node) {
-        silentSince.remove(node);
-        return gone.add(node);
+    boolean departed(int nodeId) {
+        silenceGeneration.remove(nodeId);
+        return gone.add(nodeId);
     }
 }

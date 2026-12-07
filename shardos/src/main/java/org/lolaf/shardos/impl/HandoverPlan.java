@@ -34,57 +34,37 @@ class HandoverPlan {
     /**
      * Whether a node confirmed it released a shard, during this leadership.
      */
-    interface Releases {
-        boolean released(int shard, int node);
+    @FunctionalInterface
+    interface ReleaseLedger {
+        boolean isReleased(int shard, int nodeId);
     }
 
-    static Assignment.Builder stage(Assignment base, Assignment target, Releases releases, IntPredicate expired) {
-        Assignment.Builder next = Assignment.builder(target.epoch(), target.shardCount());
-        for (int shard = 0; shard < base.shardCount().value(); shard++) {
-            int holder = base.releasing(shard).orElse(Assignment.NOBODY);
-            int owner = base.owner(shard).orElse(Assignment.NOBODY);
-            int wanted = target.owner(shard).orElse(Assignment.NOBODY);
-            int grantedTo = Assignment.NOBODY;
-            int releasedBy = Assignment.NOBODY;
-            if (holder != Assignment.NOBODY) {
-                if (releases.released(shard, holder) || expired.test(holder)) {
-                    grantedTo = wanted;
-                } else {
-                    releasedBy = holder;
-                }
-            } else if (owner == Assignment.NOBODY || owner == wanted || expired.test(owner)) {
-                grantedTo = wanted;
+    static Assignment.Builder stage(Assignment current, Assignment target, ReleaseLedger ledger, IntPredicate expired) {
+        Assignment.Builder staged = Assignment.builder(target.epoch(), target.shardCount());
+        current.shardCount().shards().forEach(shard -> {
+            int releasing = current.releasing(shard).orElse(Assignment.NOBODY);
+            int owner = current.owner(shard).orElse(Assignment.NOBODY);
+            int targetOwner = target.owner(shard).orElse(Assignment.NOBODY);
+            if (releasing != Assignment.NOBODY) {
+                boolean stopped = ledger.isReleased(shard, releasing) || expired.test(releasing);
+                place(staged, shard, stopped ? targetOwner : Assignment.NOBODY, stopped ? Assignment.NOBODY : releasing,
+                        target.standbys(shard));
+            } else if (owner == Assignment.NOBODY || owner == targetOwner || expired.test(owner)) {
+                place(staged, shard, targetOwner, Assignment.NOBODY, target.standbys(shard));
             } else {
-                releasedBy = owner;
+                place(staged, shard, Assignment.NOBODY, owner, target.standbys(shard));
             }
-            place(next, shard, grantedTo, releasedBy, target.standbys(shard));
-        }
-        return next;
+        });
+        return staged;
     }
 
-    private static void place(Assignment.Builder next, int shard, int grantedTo, int releasedBy, int[] standbys) {
+    private static void place(Assignment.Builder staged, int shard, int grantedTo, int releasedBy, int[] standbys) {
         if (grantedTo != Assignment.NOBODY) {
-            next.owner(shard, grantedTo);
+            staged.owner(shard, grantedTo);
         }
         if (releasedBy != Assignment.NOBODY) {
-            next.releasing(shard, releasedBy);
+            staged.releasing(shard, releasedBy);
         }
-        next.standbys(shard, Arrays.stream(standbys).filter(node -> node != grantedTo && node != releasedBy).toArray());
-    }
-
-    /**
-     * Whether two assignments put the same nodes in the same places, whatever their epochs.
-     */
-    static boolean sameShards(Assignment a, Assignment b) {
-        if (!a.shardCount().equals(b.shardCount())) {
-            return false;
-        }
-        for (int shard = 0; shard < a.shardCount().value(); shard++) {
-            if (!a.owner(shard).equals(b.owner(shard)) || !a.releasing(shard).equals(b.releasing(shard))
-                    || !Arrays.equals(a.standbys(shard), b.standbys(shard))) {
-                return false;
-            }
-        }
-        return true;
+        staged.standbys(shard, Arrays.stream(standbys).filter(nodeId -> nodeId != grantedTo && nodeId != releasedBy).toArray());
     }
 }

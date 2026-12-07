@@ -55,12 +55,14 @@ final class LocalCluster implements AutoCloseable {
     private final String name;
     private final int size;
     private final Path stores;
-    private final Map<Integer, PrimosNode> primos = new TreeMap<>();
-    private final Map<Integer, Shardos> shardos = new TreeMap<>();
+    private final Map<Integer, PrimosNode> primos;
+    private final Map<Integer, Shardos> shardos;
 
     LocalCluster(String name, int size) {
         this.name = name;
         this.size = size;
+        this.primos = new TreeMap<>();
+        this.shardos = new TreeMap<>();
         try {
             this.stores = Files.createTempDirectory(name);
         } catch (IOException e) {

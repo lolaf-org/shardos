@@ -17,8 +17,6 @@ package org.lolaf.shardos.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Random;
 
 import org.junit.jupiter.api.Test;
@@ -46,7 +44,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_clean_stop_moves_its_shards_at_once_and_never_overlaps() {
-        SimCluster cluster = settled(2, 3);
+        SimCluster cluster = SimCluster.acknowledged(2, 3).settle();
 
         cluster.stop(3);
 
@@ -58,7 +56,7 @@ class AcknowledgedSimulationTest {
      */
     @Test
     void closing_a_node_stops_it_and_tells_the_listener_before_returning() {
-        SimCluster cluster = settled(7, 3);
+        SimCluster cluster = SimCluster.acknowledged(7, 3).settle();
         int acting = cluster.node(3).ownedShards().length;
 
         cluster.node(3).close();
@@ -75,7 +73,7 @@ class AcknowledgedSimulationTest {
     @Test
     void a_leader_that_stops_cleanly_has_its_shards_moved_without_waiting_out_a_lease() {
         for (long seed = 1; seed <= 20; seed++) {
-            SimCluster cluster = settled(seed, 5);
+            SimCluster cluster = SimCluster.acknowledged(seed, 5).settle();
 
             cluster.stop(1);
 
@@ -85,7 +83,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_leader_crash_stops_no_other_node_and_its_shards_wait_for_the_grace() {
-        SimCluster cluster = settled(4, 5);
+        SimCluster cluster = SimCluster.acknowledged(4, 5).settle();
         int[] survivors = {2, 3, 4, 5};
         int before = acting(cluster, survivors);
 
@@ -104,7 +102,7 @@ class AcknowledgedSimulationTest {
      */
     @Test
     void a_deposed_leader_cannot_keep_a_follower_acting_past_its_own_lease() {
-        SimCluster cluster = settled(5, 5);
+        SimCluster cluster = SimCluster.acknowledged(5, 5).settle();
         cluster.election.hold(1);
         cluster.election.hold(3);
 
@@ -119,7 +117,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_leader_whose_quorum_went_quiet_moves_no_expired_holders_shards() {
-        SimCluster cluster = settled(6, 5);
+        SimCluster cluster = SimCluster.acknowledged(6, 5).settle();
         int[] held = cluster.node(1).assignment().get().ownedBy(4);
         cluster.election.quorumQuiet(1);
 
@@ -144,7 +142,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_node_that_joins_takes_its_share_through_releases_without_overlap() {
-        SimCluster cluster = settled(3, 3);
+        SimCluster cluster = SimCluster.acknowledged(3, 3).settle();
         cluster.stop(3);
         cluster.time.runUntil(cluster::converged, 2 * SECOND);
 
@@ -156,7 +154,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_crashed_owner_is_replaced_after_its_lease_and_grace_and_not_before() {
-        SimCluster cluster = settled(4, 3);
+        SimCluster cluster = SimCluster.acknowledged(4, 3).settle();
 
         cluster.crash(3);
 
@@ -167,7 +165,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void an_owner_that_wakes_from_a_long_pause_has_already_stopped() {
-        SimCluster cluster = settled(5, 3);
+        SimCluster cluster = SimCluster.acknowledged(5, 3).settle();
         int[] before = cluster.node(3).ownedShards();
         assertThat(before).isNotEmpty();
 
@@ -183,7 +181,7 @@ class AcknowledgedSimulationTest {
 
     @Test
     void a_new_leader_that_missed_a_publication_plans_from_the_newest_one_its_followers_hold() {
-        SimCluster cluster = settled(6, 4);
+        SimCluster cluster = SimCluster.acknowledged(6, 4).settle();
         cluster.election.hold(2);
         cluster.stop(4);
         cluster.time.run(2 * SECOND);
@@ -253,73 +251,18 @@ class AcknowledgedSimulationTest {
         cluster.network.loss(0.05);
         cluster.election.elect(1);
         Random random = new Random(seed);
-        List<Integer> paused = new ArrayList<>();
         for (int step = 0; step < 30; step++) {
-            disturb(cluster, random, paused);
+            cluster.disturb(random);
             if (weighted && random.nextInt(4) == 0) {
                 cluster.declare(1 + random.nextInt(5), random.nextInt(4), "zone-" + random.nextInt(3));
             }
             cluster.time.run(SECOND + random.nextInt(5_000));
         }
-        paused.forEach(cluster::resume);
+        cluster.resumeAll();
         cluster.network.heal();
         cluster.network.loss(0);
         cluster.ids().forEach(cluster::restart);
         cluster.time.runUntil(cluster::converged, 3 * GRACE);
-        return cluster;
-    }
-
-    private static void disturb(SimCluster cluster, Random random, List<Integer> paused) {
-        List<Integer> up = new ArrayList<>();
-        List<Integer> down = new ArrayList<>();
-        cluster.ids().forEach(id -> (cluster.isRunning(id) && !paused.contains(id) ? up : down).add(id));
-        switch (random.nextInt(7)) {
-            case 0:
-                if (up.size() > 2) {
-                    cluster.crash(up.get(random.nextInt(up.size())));
-                }
-                break;
-            case 1:
-                if (up.size() > 2) {
-                    cluster.stop(up.get(random.nextInt(up.size())));
-                }
-                break;
-            case 2:
-                for (int id : down) {
-                    if (!paused.contains(id)) {
-                        cluster.restart(id);
-                        break;
-                    }
-                }
-                break;
-            case 3:
-                cluster.network.sever(up.get(random.nextInt(up.size())), cluster.ids().get(random.nextInt(cluster.ids().size())));
-                break;
-            case 4:
-                cluster.election.elect(up.get(random.nextInt(up.size())));
-                break;
-            case 5:
-                if (up.size() > 2) {
-                    int id = up.get(random.nextInt(up.size()));
-                    cluster.pause(id);
-                    paused.add(id);
-                } else if (!paused.isEmpty()) {
-                    cluster.resume(paused.remove(0));
-                }
-                break;
-            default:
-                if (!paused.isEmpty()) {
-                    cluster.resume(paused.remove(0));
-                }
-                cluster.network.heal();
-                break;
-        }
-    }
-
-    private static SimCluster settled(long seed, int size) {
-        SimCluster cluster = SimCluster.acknowledged(seed, size).start();
-        cluster.election.elect(1);
-        assertThat(cluster.time.runUntil(cluster::converged, 10 * SECOND)).isTrue();
         return cluster;
     }
 }

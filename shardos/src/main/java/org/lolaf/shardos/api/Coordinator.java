@@ -31,7 +31,7 @@ public interface Coordinator {
      * The nodes that own shards, this one included. A node that votes but runs no application, such as a witness, is
      * not one of them.
      */
-    List<Node> members();
+    List<Node> nodes();
 
     /**
      * Tells every node that this leader's assignment changed.

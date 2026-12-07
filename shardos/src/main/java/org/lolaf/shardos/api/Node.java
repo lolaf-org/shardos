@@ -39,10 +39,7 @@ public final class Node {
     private final boolean self;
 
     private Node(int id, String host, boolean self) {
-        if (id < 0 || id > Assignment.MAX_NODE_ID) {
-            throw new IllegalArgumentException("node id must be 0 to " + Assignment.MAX_NODE_ID + ", but was " + id);
-        }
-        this.id = id;
+        this.id = requireId(id);
         this.host = host;
         this.self = self;
     }
@@ -56,6 +53,13 @@ public final class Node {
 
     public static Node remote(int id, String host) {
         return new Node(id, Objects.requireNonNull(host, "host"), false);
+    }
+
+    static int requireId(int id) {
+        if (id < 0 || id > Assignment.MAX_NODE_ID) {
+            throw new IllegalArgumentException("node id must be 0 to " + Assignment.MAX_NODE_ID + ", but was " + id);
+        }
+        return id;
     }
 
     /**

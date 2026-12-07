@@ -32,14 +32,17 @@ import org.lolaf.shardos.api.Node;
 final class ScriptedCoordinator implements Coordinator {
 
     private final int self;
-    private final List<Node> members = new ArrayList<>();
-    private final AtomicLong version = new AtomicLong();
-    private volatile long leadingTerm = -1;
+    private final List<Node> members;
+    private final AtomicLong version;
+    private volatile long leadingTerm;
     private volatile boolean refusePublish;
     private volatile CoordinatorListener listener;
 
     ScriptedCoordinator(int self, int... others) {
         this.self = self;
+        this.members = new ArrayList<>();
+        this.version = new AtomicLong();
+        this.leadingTerm = -1;
         members.add(Node.self(self));
         for (int other : others) {
             members.add(Node.remote(other, "node-" + other));
@@ -52,7 +55,7 @@ final class ScriptedCoordinator implements Coordinator {
     }
 
     @Override
-    public List<Node> members() {
+    public List<Node> nodes() {
         return List.copyOf(members);
     }
 

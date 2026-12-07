@@ -16,9 +16,11 @@
 package org.lolaf.shardos.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -38,7 +40,7 @@ class LeaderTest {
 
     private final Map<Integer, RequestHandler> network = InMemoryTransport.network();
     private final ScriptedCoordinator coordinator = new ScriptedCoordinator(1, 2, 3);
-    private final Authenticator auth = Authenticator.hmacSha256(SECRET);
+    private final Authenticator auth = Authenticator.hmac("HmacSHA256", List.of(SECRET));
     private final InMemoryTransport client = new InMemoryTransport(network);
     private final Shardos shardos = Shardos.create(ShardosSettings.builder()
             .coordinator(coordinator)
@@ -60,7 +62,7 @@ class LeaderTest {
 
         Protocol.Answer answer = ask(Protocol.fetch(2));
 
-        assertThat(answer.kind()).isEqualTo(Protocol.Kind.ASSIGNMENT);
+        assertThat(answer.kind()).isEqualTo(Protocol.AnswerKind.ASSIGNMENT);
         Assignment fetched = AssignmentCodec.decode(answer.payload());
         assertThat(fetched.epoch()).as("the epoch the election published it under").isEqualTo(Epoch.of(4, 1));
         assertThat(fetched).isEqualTo(shardos.assignment().get());
@@ -74,19 +76,19 @@ class LeaderTest {
         shardos.start();
         coordinator.follow(2, 4);
 
-        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(3)).kind() == Protocol.Kind.NOT_LEADER);
-        assertThat(ask(Protocol.hello(3, 99)).kind()).isEqualTo(Protocol.Kind.NOT_LEADER);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(3)).kind() == Protocol.AnswerKind.NOT_LEADER);
+        assertThat(ask(Protocol.hello(3, 99)).kind()).isEqualTo(Protocol.AnswerKind.NOT_LEADER);
     }
 
     @Test
     void a_leader_that_loses_leadership_stops_serving_its_assignment() {
         shardos.start();
         coordinator.lead(4);
-        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.Kind.ASSIGNMENT);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.AnswerKind.ASSIGNMENT);
 
         coordinator.follow(3, 5);
 
-        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.Kind.NOT_LEADER);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.AnswerKind.NOT_LEADER);
     }
 
     @Test
@@ -94,7 +96,7 @@ class LeaderTest {
         shardos.start();
         coordinator.leadButLoseItBeforePublishing(4);
 
-        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.Kind.NOT_LEADER);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> ask(Protocol.fetch(2)).kind() == Protocol.AnswerKind.NOT_LEADER);
         assertThat(shardos.assignment()).isEmpty();
     }
 
@@ -103,11 +105,11 @@ class LeaderTest {
         shardos.start();
         coordinator.lead(4);
         await().atMost(5, TimeUnit.SECONDS).until(() -> shardos.assignment().isPresent());
-        Authenticator stranger = Authenticator.hmacSha256("not-the-secret".getBytes(StandardCharsets.UTF_8));
+        Authenticator stranger = Authenticator.hmac("HmacSHA256", List.of("not-the-secret".getBytes(StandardCharsets.UTF_8)));
 
         byte[] answer = client.request(Node.remote(1, "node-1"), stranger.sign(Protocol.fetch(2))).join();
 
-        assertThat(Protocol.readAnswer(auth.verify(answer)).kind()).isEqualTo(Protocol.Kind.REFUSED);
+        assertThat(Protocol.readAnswer(auth.verify(answer)).kind()).isEqualTo(Protocol.AnswerKind.REFUSED);
     }
 
     @Test
@@ -119,7 +121,7 @@ class LeaderTest {
         Protocol.Answer first = ask(Protocol.hello(2, 1234));
         Protocol.Answer second = ask(Protocol.hello(2, 5678));
 
-        assertThat(first.kind()).isEqualTo(Protocol.Kind.SESSION);
+        assertThat(first.kind()).isEqualTo(Protocol.AnswerKind.SESSION);
         assertThat(first.nonce()).isEqualTo(1234);
         assertThat(second.nonce()).isEqualTo(5678);
         assertThat(second.session()).as("a second HELLO opens a new session").isNotEqualTo(first.session());
@@ -127,7 +129,7 @@ class LeaderTest {
 
     @Test
     void a_builder_without_a_secret_or_an_explicit_choice_is_refused() {
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> Shardos.create(ShardosSettings.builder()
+        assertThatThrownBy(() -> Shardos.create(ShardosSettings.builder()
                         .coordinator(coordinator).transport(client).shardCount(ShardCount.of(4)).build()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("unauthenticated");

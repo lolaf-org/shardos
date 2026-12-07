@@ -36,7 +36,7 @@ class AuthenticatorTest {
 
     @Test
     void signed_bytes_verify_back_to_the_message() {
-        Authenticator auth = Authenticator.hmacSha256(NEW);
+        Authenticator auth = Authenticator.hmac("HmacSHA256", List.of(NEW));
 
         byte[] signed = auth.sign(assignment);
 
@@ -47,7 +47,7 @@ class AuthenticatorTest {
 
     @Test
     void changing_any_byte_fails_verification() {
-        Authenticator auth = Authenticator.hmacSha256(NEW);
+        Authenticator auth = Authenticator.hmac("HmacSHA256", List.of(NEW));
         byte[] signed = auth.sign(assignment);
 
         for (int i = 0; i < signed.length; i++) {
@@ -62,9 +62,9 @@ class AuthenticatorTest {
 
     @Test
     void a_different_secret_or_algorithm_fails_verification() {
-        byte[] signed = Authenticator.hmacSha256(NEW).sign(assignment);
+        byte[] signed = Authenticator.hmac("HmacSHA256", List.of(NEW)).sign(assignment);
 
-        assertThatThrownBy(() -> Authenticator.hmacSha256(OLD).verify(signed))
+        assertThatThrownBy(() -> Authenticator.hmac("HmacSHA256", List.of(OLD)).verify(signed))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> Authenticator.hmac("HmacSHA512", List.of(NEW)).verify(signed))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -72,9 +72,9 @@ class AuthenticatorTest {
 
     @Test
     void untagged_bytes_are_refused_by_a_node_that_expects_a_tag() {
-        assertThatThrownBy(() -> Authenticator.hmacSha256(NEW).verify(assignment))
+        assertThatThrownBy(() -> Authenticator.hmac("HmacSHA256", List.of(NEW)).verify(assignment))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> Authenticator.hmacSha256(NEW).verify(new byte[3]))
+        assertThatThrownBy(() -> Authenticator.hmac("HmacSHA256", List.of(NEW)).verify(new byte[3]))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("shorter than its tag");
     }
@@ -83,9 +83,9 @@ class AuthenticatorTest {
     void a_rotation_window_accepts_both_secrets_and_signs_with_the_new_one() {
         Authenticator rotating = Authenticator.hmac("HmacSHA256", List.of(NEW, OLD));
 
-        assertThat(rotating.verify(Authenticator.hmacSha256(OLD).sign(assignment))).isEqualTo(assignment);
-        assertThat(rotating.verify(Authenticator.hmacSha256(NEW).sign(assignment))).isEqualTo(assignment);
-        assertThat(Authenticator.hmacSha256(NEW).verify(rotating.sign(assignment)))
+        assertThat(rotating.verify(Authenticator.hmac("HmacSHA256", List.of(OLD)).sign(assignment))).isEqualTo(assignment);
+        assertThat(rotating.verify(Authenticator.hmac("HmacSHA256", List.of(NEW)).sign(assignment))).isEqualTo(assignment);
+        assertThat(Authenticator.hmac("HmacSHA256", List.of(NEW)).verify(rotating.sign(assignment)))
                 .as("a node already moved to the new secret still accepts what a rotating node signs")
                 .isEqualTo(assignment);
     }
@@ -94,14 +94,13 @@ class AuthenticatorTest {
     void disabled_authentication_passes_bytes_through() {
         Authenticator none = Authenticator.disabled();
 
-        assertThat(none.tagBytes()).isZero();
         assertThat(none.verify(none.sign(assignment))).isEqualTo(assignment);
     }
 
     @Test
     void empty_secrets_and_unknown_algorithms_are_refused() {
         assertThatThrownBy(() -> Authenticator.hmac("HmacSHA256", List.of())).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> Authenticator.hmacSha256(new byte[0])).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Authenticator.hmac("HmacSHA256", List.of(new byte[0]))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> Authenticator.hmac("NoSuchMac", List.of(NEW)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("NoSuchMac");
@@ -110,7 +109,7 @@ class AuthenticatorTest {
     @Test
     void the_caller_keeps_no_handle_on_the_secret() {
         byte[] secret = NEW.clone();
-        Authenticator auth = Authenticator.hmacSha256(secret);
+        Authenticator auth = Authenticator.hmac("HmacSHA256", List.of(secret));
         byte[] signed = auth.sign(assignment);
 
         java.util.Arrays.fill(secret, (byte) 0);

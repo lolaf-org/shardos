@@ -17,6 +17,7 @@ package org.lolaf.shardos.impl;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -36,90 +37,79 @@ import org.lolaf.shardos.api.ShardCount;
  */
 public final class StandbyPlacement implements Placement {
 
-    private final Placement owners;
-    private final int count;
+    private final Placement ownerPlacement;
+    private final int standbyCount;
 
-    public StandbyPlacement(Placement owners, int count) {
-        if (count < 0 || count > Assignment.MAX_STANDBYS) {
-            throw new IllegalArgumentException("standbys must be 0 to " + Assignment.MAX_STANDBYS + ", but was " + count);
+    public StandbyPlacement(Placement ownerPlacement, int standbyCount) {
+        if (standbyCount < 0 || standbyCount > Assignment.MAX_STANDBYS) {
+            throw new IllegalArgumentException("standbys must be 0 to " + Assignment.MAX_STANDBYS + ", but was " + standbyCount);
         }
-        this.owners = owners;
-        this.count = count;
+        this.ownerPlacement = ownerPlacement;
+        this.standbyCount = standbyCount;
     }
 
     @Override
     public Assignment place(Epoch epoch, ShardCount shardCount, Collection<Member> members,
                             Optional<Assignment> previous) {
-        Assignment placed = owners.place(epoch, shardCount, members, previous);
-        List<Member> eligible = AffinityPlacement.eligible(members);
-        Map<Integer, Member> byId = new HashMap<>();
-        for (Member member : eligible) {
-            byId.put(member.id(), member);
-        }
+        Assignment placed = ownerPlacement.place(epoch, shardCount, members, previous);
+        Map<Integer, Member> eligible = Member.byId(AffinityPlacement.eligible(members));
         Map<Integer, Integer> standbyLoad = new HashMap<>();
 
         Assignment.Builder builder = Assignment.builder(epoch, shardCount);
-        for (int shard = 0; shard < shardCount.value(); shard++) {
-            if (placed.owner(shard).isEmpty()) {
-                continue;
-            }
-            int owner = placed.owner(shard).getAsInt();
+        shardCount.shards().forEach(shard -> placed.owner(shard).ifPresent(owner -> {
+            int[] previousStandbys = previous.map(assignment -> assignment.standbys(shard)).orElse(Shards.NONE);
             builder.owner(shard, owner);
-
-            List<Integer> chosen = new ArrayList<>();
-            Set<String> usedZones = new HashSet<>();
-            Member ownerMember = byId.get(owner);
-            if (ownerMember != null) {
-                usedZones.add(ownerMember.zone());
-            }
-            int[] before = previous.isPresent() ? previous.get().standbys(shard) : new int[0];
-            for (int kept : before) {
-                Member member = byId.get(kept);
-                if (chosen.size() < count && member != null && kept != owner
-                        && (!usedZones.contains(member.zone()) || !anyInNewZone(eligible, owner, chosen, usedZones))) {
-                    choose(member, chosen, usedZones, standbyLoad);
-                }
-            }
-            while (chosen.size() < count) {
-                Member best = null;
-                for (Member candidate : eligible) {
-                    if (candidate.id() != owner && !chosen.contains(candidate.id())
-                            && (best == null || better(candidate, best, usedZones, standbyLoad))) {
-                        best = candidate;
-                    }
-                }
-                if (best == null) {
-                    break;
-                }
-                choose(best, chosen, usedZones, standbyLoad);
-            }
-            builder.standbys(shard, chosen.stream().mapToInt(Integer::intValue).toArray());
-        }
+            builder.standbys(shard, standbysFor(owner, previousStandbys, eligible, standbyLoad));
+        }));
         return builder.build();
     }
 
-    private static boolean better(Member candidate, Member best, Set<String> usedZones, Map<Integer, Integer> load) {
-        boolean candidateNew = !usedZones.contains(candidate.zone());
-        boolean bestNew = !usedZones.contains(best.zone());
-        if (candidateNew != bestNew) {
-            return candidateNew;
-        }
-        int byLoad = Integer.compare(load.getOrDefault(candidate.id(), 0), load.getOrDefault(best.id(), 0));
-        return byLoad != 0 ? byLoad < 0 : candidate.id() < best.id();
-    }
-
-    private static boolean anyInNewZone(List<Member> eligible, int owner, List<Integer> chosen, Set<String> usedZones) {
-        for (Member member : eligible) {
-            if (member.id() != owner && !chosen.contains(member.id()) && !usedZones.contains(member.zone())) {
-                return true;
+    /**
+     * A previous standby is kept while it stays valid, unless it sits in a used zone and a free member offers a new one.
+     */
+    private int[] standbysFor(int owner, int[] previousStandbys, Map<Integer, Member> eligible,
+                              Map<Integer, Integer> standbyLoad) {
+        List<Integer> chosen = new ArrayList<>();
+        Set<String> usedZones = new HashSet<>();
+        Optional.ofNullable(eligible.get(owner)).ifPresent(member -> usedZones.add(member.zone()));
+        for (int kept : previousStandbys) {
+            Member member = eligible.get(kept);
+            if (chosen.size() < standbyCount && member != null && kept != owner
+                    && (!usedZones.contains(member.zone()) || !anyFreeInNewZone(eligible.values(), owner, chosen, usedZones))) {
+                choose(member, chosen, usedZones, standbyLoad);
             }
         }
-        return false;
+        while (chosen.size() < standbyCount) {
+            Optional<Member> best = eligible.values().stream()
+                    .filter(candidate -> isFree(candidate, owner, chosen))
+                    .min(preference(usedZones, standbyLoad));
+            if (best.isEmpty()) {
+                break;
+            }
+            choose(best.get(), chosen, usedZones, standbyLoad);
+        }
+        return chosen.stream().mapToInt(Integer::intValue).toArray();
     }
 
-    private static void choose(Member member, List<Integer> chosen, Set<String> usedZones, Map<Integer, Integer> load) {
+    private static Comparator<Member> preference(Set<String> usedZones, Map<Integer, Integer> standbyLoad) {
+        return Comparator.comparing((Member member) -> usedZones.contains(member.zone()))
+                .thenComparingInt(member -> standbyLoad.getOrDefault(member.id(), 0))
+                .thenComparingInt(Member::id);
+    }
+
+    private static boolean isFree(Member member, int owner, List<Integer> chosen) {
+        return member.id() != owner && !chosen.contains(member.id());
+    }
+
+    private static boolean anyFreeInNewZone(Collection<Member> eligible, int owner, List<Integer> chosen,
+                                            Set<String> usedZones) {
+        return eligible.stream().anyMatch(member -> isFree(member, owner, chosen) && !usedZones.contains(member.zone()));
+    }
+
+    private static void choose(Member member, List<Integer> chosen, Set<String> usedZones,
+                               Map<Integer, Integer> standbyLoad) {
         chosen.add(member.id());
         usedZones.add(member.zone());
-        load.merge(member.id(), 1, Integer::sum);
+        standbyLoad.merge(member.id(), 1, Integer::sum);
     }
 }

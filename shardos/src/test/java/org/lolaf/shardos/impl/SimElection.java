@@ -47,18 +47,24 @@ final class SimElection {
 
     private final SimTime time;
     private final List<Integer> ids;
-    private final Map<Integer, CoordinatorListener> listeners = new HashMap<>();
-    private final Set<Integer> live = new HashSet<>();
-    private final Map<Integer, List<Consumer<CoordinatorListener>>> held = new HashMap<>();
-    private final Map<Integer, Long> confirmationFrozenAt = new HashMap<>();
-    private final Set<Integer> silenced = new HashSet<>();
+    private final Map<Integer, CoordinatorListener> listeners;
+    private final Set<Integer> live;
+    private final Map<Integer, List<Consumer<CoordinatorListener>>> held;
+    private final Map<Integer, Long> confirmationFrozenAt;
+    private final Set<Integer> silenced;
     private long term;
-    private int leader = -1;
+    private int leader;
     private long version;
 
     SimElection(SimTime time, List<Integer> ids) {
         this.time = time;
         this.ids = List.copyOf(ids);
+        this.listeners = new HashMap<>();
+        this.live = new HashSet<>();
+        this.held = new HashMap<>();
+        this.confirmationFrozenAt = new HashMap<>();
+        this.silenced = new HashSet<>();
+        this.leader = -1;
     }
 
     Coordinator coordinatorFor(int id) {
@@ -69,7 +75,7 @@ final class SimElection {
             }
 
             @Override
-            public List<Node> members() {
+            public List<Node> nodes() {
                 List<Node> members = new ArrayList<>();
                 for (int member : ids) {
                     members.add(node(member, id));

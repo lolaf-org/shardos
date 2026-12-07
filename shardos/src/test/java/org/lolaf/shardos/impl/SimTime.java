@@ -26,14 +26,16 @@ import java.util.function.BooleanSupplier;
 final class SimTime {
 
     private final Random random;
-    private final PriorityQueue<Event> queue = new PriorityQueue<>();
+    private final PriorityQueue<Event> queue;
     private long now;
     private long sequence;
-    private Runnable afterEach = () -> {
-    };
+    private Runnable afterEach;
 
     SimTime(long seed) {
         this.random = new Random(seed);
+        this.queue = new PriorityQueue<>();
+        this.afterEach = () -> {
+        };
     }
 
     long now() {

@@ -15,14 +15,7 @@
  */
 package org.lolaf.shardos.impl;
 
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Appends and checks the tag that proves bytes came from a node holding the cluster's secret, so a transport needs no
@@ -33,74 +26,14 @@ import javax.crypto.spec.SecretKeySpec;
  * Replaying old tagged bytes buys nothing either, because the epoch they carry is checked against the one the node
  * was told about.
  *
- * <p>Thread-safe: a {@link Mac} is made per call, which costs microseconds on a path taken once per publication.
+ * <p>Thread-safe.
  */
-final class Authenticator {
-
-    /**
-     * 128 bits. A tag is the whole of what stops a forged assignment, and no standard {@code Mac} is shorter.
-     */
-    static final int MIN_TAG_BYTES = 16;
-
-    private final String algorithm;
-    private final List<byte[]> secrets;
-    private final int tagBytes;
-
-    private Authenticator(String algorithm, List<byte[]> secrets) {
-        this.algorithm = algorithm;
-        this.secrets = secrets;
-        this.tagBytes = secrets.isEmpty() ? 0 : newMac(secrets.get(0)).getMacLength();
-        if (!secrets.isEmpty() && tagBytes < MIN_TAG_BYTES) {
-            throw new IllegalArgumentException(algorithm + " makes a " + tagBytes + "-byte tag, under the "
-                    + MIN_TAG_BYTES + " bytes required");
-        }
-    }
-
-    /**
-     * No authentication: for a trusted network only, and never the default an application is steered to.
-     */
-    static Authenticator disabled() {
-        return new Authenticator(null, List.of());
-    }
-
-    /**
-     * @param secrets the first signs and any verifies, so a secret is rotated by adding the new one first, rolling the
-     *                nodes, then removing the old one
-     */
-    static Authenticator hmac(String algorithm, List<byte[]> secrets) {
-        if (secrets.isEmpty()) {
-            throw new IllegalArgumentException("at least one secret is required; use disabled() for none");
-        }
-        List<byte[]> copies = new ArrayList<>();
-        for (byte[] secret : secrets) {
-            if (secret.length == 0) {
-                throw new IllegalArgumentException("a secret must not be empty");
-            }
-            copies.add(secret.clone());
-        }
-        return new Authenticator(algorithm, List.copyOf(copies));
-    }
-
-    static Authenticator hmacSha256(byte[] secret) {
-        return hmac("HmacSHA256", List.of(secret));
-    }
-
-    int tagBytes() {
-        return tagBytes;
-    }
+interface Authenticator {
 
     /**
      * The message with its tag appended.
      */
-    byte[] sign(byte[] message) {
-        if (secrets.isEmpty()) {
-            return message.clone();
-        }
-        byte[] signed = Arrays.copyOf(message, message.length + tagBytes);
-        byte[] tag = newMac(secrets.get(0)).doFinal(message);
-        System.arraycopy(tag, 0, signed, message.length, tagBytes);
-        return signed;
-    }
+    byte[] sign(byte[] message);
 
     /**
      * The message without its tag.
@@ -108,30 +41,30 @@ final class Authenticator {
      * @throws IllegalArgumentException when no secret here produced the tag, which is also what a wrong secret, a
      *                                  different algorithm or untagged bytes look like
      */
-    byte[] verify(byte[] signed) {
-        if (secrets.isEmpty()) {
-            return signed.clone();
-        }
-        if (signed.length < tagBytes) {
-            throw new IllegalArgumentException("authentication failed: shorter than its tag");
-        }
-        byte[] message = Arrays.copyOf(signed, signed.length - tagBytes);
-        byte[] tag = Arrays.copyOfRange(signed, message.length, signed.length);
-        for (byte[] secret : secrets) {
-            if (MessageDigest.isEqual(tag, newMac(secret).doFinal(message))) {
-                return message;
+    byte[] verify(byte[] signed);
+
+    /**
+     * No authentication: for a trusted network only, and never the default an application is steered to.
+     */
+    static Authenticator disabled() {
+        return new Authenticator() {
+            @Override
+            public byte[] sign(byte[] message) {
+                return message.clone();
             }
-        }
-        throw new IllegalArgumentException("authentication failed: no configured secret produced this tag");
+
+            @Override
+            public byte[] verify(byte[] signed) {
+                return signed.clone();
+            }
+        };
     }
 
-    private Mac newMac(byte[] secret) {
-        try {
-            Mac mac = Mac.getInstance(algorithm);
-            mac.init(new SecretKeySpec(secret, algorithm));
-            return mac;
-        } catch (GeneralSecurityException e) {
-            throw new IllegalArgumentException("cannot authenticate with " + algorithm, e);
-        }
+    /**
+     * @param secrets the first signs and any verifies, so a secret is rotated by adding the new one first, rolling the
+     *                nodes, then removing the old one
+     */
+    static Authenticator hmac(String algorithm, List<byte[]> secrets) {
+        return new HmacAuthenticator(algorithm, secrets);
     }
 }

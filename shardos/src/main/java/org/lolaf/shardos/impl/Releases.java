@@ -18,6 +18,7 @@ package org.lolaf.shardos.impl;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 import org.lolaf.shardos.api.Assignment;
 import org.lolaf.shardos.api.Epoch;
@@ -28,13 +29,15 @@ import org.lolaf.shardos.api.Epoch;
  */
 final class Releases {
 
-    private final int self;
-    private final Set<Integer> confirmed = new HashSet<>();
-    private final Set<Integer> unsent = new TreeSet<>();
-    private Epoch sentFor;
+    private final int selfId;
+    private final Set<Integer> confirmed;
+    private final Set<Integer> unsent;
+    private Epoch queuedFor;
 
-    Releases(int self) {
-        this.self = self;
+    Releases(int selfId) {
+        this.selfId = selfId;
+        this.confirmed = new HashSet<>();
+        this.unsent = new TreeSet<>();
     }
 
     /**
@@ -42,11 +45,12 @@ final class Releases {
      * again: the leader forgets a release once it grants the shard, and a node that skipped a version granting it back
      * and releasing it again cannot tell, so a confirmation stays true until it sees the grant.
      */
-    void follow(Assignment assignment) {
-        confirmed.removeIf(shard -> assignment.releasing(shard).orElse(-1) != self);
-        unsent.removeIf(shard -> assignment.releasing(shard).orElse(-1) != self);
-        if (!assignment.epoch().equals(sentFor)) {
-            sentFor = assignment.epoch();
+    void track(Assignment assignment) {
+        Predicate<Integer> noLongerReleasing = shard -> !assignment.isBeingReleasedBy(shard, selfId);
+        confirmed.removeIf(noLongerReleasing);
+        unsent.removeIf(noLongerReleasing);
+        if (!assignment.epoch().equals(queuedFor)) {
+            queuedFor = assignment.epoch();
             unsent.addAll(confirmed);
         }
     }
@@ -62,7 +66,7 @@ final class Releases {
         return confirmed;
     }
 
-    void send(int shard) {
+    void queue(int shard) {
         unsent.add(shard);
     }
 
@@ -70,7 +74,7 @@ final class Releases {
      * A confirmation belongs to the leadership that received it; the next one must hear it again, or a shard it
      * inherits as released waits for a confirmation already given.
      */
-    void sendAllAgain() {
+    void requeueAll() {
         unsent.addAll(confirmed);
     }
 
